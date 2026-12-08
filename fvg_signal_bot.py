@@ -22,6 +22,7 @@ BTC signal bot -> Telegram. Two strategies, same rules as the 2022-2026 backtest
   python fvg_signal_bot.py --test   -> يرسل رسالة تجربة إلى تيليغرام
 """
 
+import bisect
 import json
 import math
 import os
@@ -61,6 +62,12 @@ def load_config():
         "DONCH_N": int(get("DONCH_N", 20)),
         "DONCH_EXIT_N": int(get("DONCH_EXIT_N", 10)),
         "DONCH_ATR_MULT": float(get("DONCH_ATR_MULT", 2.0)),
+        "ENABLE_GOLD": str(get("ENABLE_GOLD", "true")).lower() == "true",
+        "TWELVEDATA_API_KEY": str(get("TWELVEDATA_API_KEY", "")).strip(),
+        "GOLD_SL": float(get("GOLD_SL", 5.0)),           # وقف ثابت بالدولار
+        "GOLD_TP": float(get("GOLD_TP", 10.0)),          # هدف ثابت بالدولار
+        "GOLD_MIN_GAP_PCT": float(get("GOLD_MIN_GAP_PCT", 0.01)),
+        "GOLD_WAIT_BARS": int(get("GOLD_WAIT_BARS", 48)),  # 48 x 5 دقائق = 4 ساعات
         "MIN_LOT": float(get("MIN_LOT", 0.01)),          # أصغر لوت عند Exness
         "LOT_STEP": float(get("LOT_STEP", 0.01)),
         "STATE_FILE": str(get("STATE_FILE", os.path.join(HERE, "state.json"))),
@@ -209,6 +216,147 @@ def donchian_step(c, i, pos, cfg):
     if (side == 1 and c[i]["c"] < lvl) or (side == -1 and c[i]["c"] > lvl):
         return "exit", c[i]["c"]
     return None, None
+
+
+# ------------------------------------------------------------- استراتيجية 3: سكالبينج الذهب
+M5 = 5 * 60
+
+
+def gold_candles(cfg):
+    """Twelve Data XAU/USD 5-minute candles (UTC), oldest -> newest. 1 API credit."""
+    q = urllib.parse.urlencode({"symbol": "XAU/USD", "interval": "5min", "outputsize": 5000,
+                                "timezone": "UTC", "order": "ASC", "apikey": cfg["TWELVEDATA_API_KEY"]})
+    d = http_json("https://api.twelvedata.com/time_series?" + q, timeout=30)
+    if d.get("status") != "ok":
+        raise RuntimeError("Twelve Data: " + str(d.get("message", d))[:200])
+    out = []
+    for v in d["values"]:
+        t = int(datetime.strptime(v["datetime"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp())
+        out.append({"t": t, "o": float(v["open"]), "h": float(v["high"]), "l": float(v["low"]), "c": float(v["close"])})
+    return out
+
+
+def hourly_from(c5):
+    """Aggregate 5-minute bars into 1-hour bars keyed by hour start."""
+    hours = {}
+    for x in c5:
+        k = x["t"] // H1 * H1
+        b = hours.get(k)
+        if b is None:
+            hours[k] = {"t": k, "o": x["o"], "h": x["h"], "l": x["l"], "c": x["c"]}
+        else:
+            b["h"] = max(b["h"], x["h"]); b["l"] = min(b["l"], x["l"]); b["c"] = x["c"]
+    return [hours[k] for k in sorted(hours)]
+
+
+def gold_trend_state(h, cfg):
+    """1h Donchian(20)+EMA200 trend: +1 after an up-breakout, -1 after a down-breakout.
+    Returns {hour_start: state after that hour closed}."""
+    ev = ema([x["c"] for x in h], cfg["EMA_PERIOD"])
+    n, st, out = 20, 0, {}
+    for i, x in enumerate(h):
+        if i >= n:
+            hi = max(y["h"] for y in h[i - n:i]); lo = min(y["l"] for y in h[i - n:i])
+            if x["c"] > hi and x["c"] > ev[i]:
+                st = 1
+            elif x["c"] < lo and x["c"] < ev[i]:
+                st = -1
+        out[x["t"]] = st
+    return out
+
+
+def trend_at(state, t):
+    """State of the last closed hour before the hour that contains t (carried over gaps)."""
+    keys = state.get("_keys")
+    if keys is None:
+        keys = state["_keys"] = sorted(k for k in state if k != "_keys")
+    j = bisect.bisect_right(keys, t // H1 * H1 - H1) - 1
+    return state[keys[j]] if j >= 0 else 0
+
+
+def gold_setup(c, i, ev, state, cfg):
+    """FVG on 5m bars i-2..i, with M5 EMA200 and the 1h trend of the last closed hour."""
+    if i < 2:
+        return None
+    b1, b3 = c[i - 2], c[i]
+    min_gap = b3["c"] * cfg["GOLD_MIN_GAP_PCT"] / 100.0
+    side = 0
+    if b3["l"] > b1["h"] and b3["l"] - b1["h"] >= min_gap:
+        side, entry = 1, b3["l"]
+    elif b3["h"] < b1["l"] and b1["l"] - b3["h"] >= min_gap:
+        side, entry = -1, b3["h"]
+    if side == 0 or (b3["c"] - ev[i]) * side <= 0:
+        return None
+    trend = trend_at(state, b3["t"])
+    if trend != side:
+        return None
+    return {"side": side, "entry": entry, "sl": entry - side * cfg["GOLD_SL"],
+            "tp": entry + side * cfg["GOLD_TP"], "bar_t": b3["t"], "ema": ev[i]}
+
+
+def gold_lot_lines(cfg):
+    """Exness XAUUSDm: 1.00 lot = 100 oz, so 0.01 lot loses 1$ per 1$ move."""
+    risk_money = cfg["BALANCE"] * cfg["RISK_PCT"] / 100.0
+    per_lot = cfg["GOLD_SL"] * 100.0
+    lots = math.floor(risk_money / per_lot / cfg["LOT_STEP"]) * cfg["LOT_STEP"]
+    if lots >= cfg["MIN_LOT"]:
+        return ["💰 اللوت المناسب لرصيد {}$ ومخاطرة {:g}%: {:.2f}".format(fmt(cfg["BALANCE"]), cfg["RISK_PCT"], lots),
+                "   الخسارة إن ضُرب الوقف ≈ {:.2f}$".format(lots * per_lot)]
+    min_risk = cfg["MIN_LOT"] * per_lot
+    return ["⚠️ قاعدة {:g}% = {:.2f}$ فقط، وأصغر لوت 0.01 يخاطر بـ {:.2f}$ ({:.0f}% من رصيدك).".format(
+                cfg["RISK_PCT"], risk_money, min_risk, 100.0 * min_risk / max(cfg["BALANCE"], 1e-9)),
+            "   حسب قواعدك: الأفضل تنفيذها على الديمو حتى يكبر الحساب."]
+
+
+def build_gold_message(s, cfg):
+    buy = s["side"] == 1
+    expires = local(s["bar_t"] + M5) + timedelta(minutes=5 * cfg["GOLD_WAIT_BARS"])
+    lines = [
+        ("🟡🟢 ذهب: شراء معلّق (Buy Limit)" if buy else "🟡🔴 ذهب: بيع معلّق (Sell Limit)") + " | XAUUSD | M5 سكالبينج",
+        "",
+        "📍 الدخول: {:.2f}".format(s["entry"]),
+        "🛑 الوقف: {:.2f}  (5$)".format(s["sl"]),
+        "🎯 الهدف: {:.2f}  (10$ = 1:2)".format(s["tp"]),
+        "⏳ صالحة حتى: " + expires.strftime("%H:%M") + " بتوقيت الجزائر، ثم ألغِ الأمر",
+        "",
+        "الاتجاه: FVG مع EMA200 ومع ترند الساعة " + ("الصاعد" if buy else "الهابط"),
+        "",
+    ]
+    lines += gold_lot_lines(cfg)
+    lines += ["", "⚠️ لا تأخذ هدفاً أصغر من 10$: في الاختبار، الهدف الصغير (3$) كان خاسراً.",
+              "تحقق من أخبار أمريكا القوية (CPI / FOMC / NFP) خلال 30 دقيقة قبل الدخول.",
+              "السعر من Twelve Data وقد يختلف قليلاً عن Exness. إشارة فنية فقط، القرار لك."]
+    return "\n".join(lines)
+
+
+def check_gold(cfg, st):
+    if not cfg["TWELVEDATA_API_KEY"]:
+        print("gold: TWELVEDATA_API_KEY not set, skipped")
+        return
+    c = closed_only(gold_candles(cfg), M5)
+    ev = ema([x["c"] for x in c], cfg["EMA_PERIOD"])
+    state = gold_trend_state(hourly_from(c), cfg)
+    last_done = st.get("last_gold_bar", 0)
+    first = last_done == 0
+    for i in range(max(2, len(c) - 6), len(c)):      # bars closed since the last run (runs every ~5-15 min)
+        s = gold_setup(c, i, ev, state, cfg)
+        if not s or s["bar_t"] <= last_done:
+            continue
+        st["last_gold_bar"] = s["bar_t"]
+        if first:
+            continue                                   # first run: do not send old setups
+        later = c[i + 1:]
+        touched = any((x["l"] <= s["entry"]) if s["side"] == 1 else (x["h"] >= s["entry"]) for x in later)
+        if touched:
+            print("gold setup already filled before the bot saw it, skipped", local(s["bar_t"]))
+            continue
+        msg = build_gold_message(s, cfg)
+        print(msg)
+        send_telegram(cfg, msg)
+    if first:
+        st["last_gold_bar"] = max(st.get("last_gold_bar", 0), c[-1]["t"])
+    print("Gold checked | last 5m bar {} | close {:.2f} | EMA {:.2f} | 1h trend {}".format(
+        local(c[-1]["t"]).strftime("%Y-%m-%d %H:%M"), c[-1]["c"], ev[-1], trend_at(state, c[-1]["t"])))
 
 
 # ------------------------------------------------------------- اللوت
@@ -426,13 +574,18 @@ def check_once(cfg, st):
             check_donchian(cfg, st)
         except Exception as e:  # noqa: BLE001
             print("Donchian error:", e)
+    if cfg["ENABLE_GOLD"]:
+        try:
+            check_gold(cfg, st)
+        except Exception as e:  # noqa: BLE001
+            print("Gold error:", e)
 
 
 def main():
     cfg = load_config()
     if "--test" in sys.argv:
-        ok = send_telegram(cfg, "✅ بوت إشارات البيتكوين يعمل (FVG + Donchian). الرصيد في الإعدادات: {}$".format(
-            fmt(cfg["BALANCE"])))
+        ok = send_telegram(cfg, "✅ بوت الإشارات يعمل: بيتكوين (FVG + Donchian) + ذهب (سكالبينج M5){}. الرصيد في الإعدادات: {}$".format(
+            "" if cfg["TWELVEDATA_API_KEY"] else " ⚠️ مفتاح Twelve Data غير موجود بعد", fmt(cfg["BALANCE"])))
         print("sent" if ok else "not sent")
         return
     st = load_state(cfg)
