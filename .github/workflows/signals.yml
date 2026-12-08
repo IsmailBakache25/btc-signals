@@ -33,7 +33,7 @@ jobs:
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          BALANCE: ${{ vars.BALANCE || '18' }}
+          BALANCE: ${{ vars.BALANCE || '50' }}
           RISK_PCT: ${{ vars.RISK_PCT || '1' }}
           SKIP_WEEKENDS: ${{ vars.SKIP_WEEKENDS || 'true' }}
         run: |
