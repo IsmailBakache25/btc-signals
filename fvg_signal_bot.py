@@ -1,14 +1,18 @@
 """
-بوت إشارات FVG + الترند للبيتكوين على تيليغرام - نسخة إسماعيل
-FVG + EMA200 trend signal bot for BTC -> Telegram.
+بوت إشارات البيتكوين على تيليغرام - نسخة إسماعيل
+BTC signal bot -> Telegram. Two strategies, same rules as the 2022-2026 backtest:
 
-نفس قاعدة الروبوت Ismail_FVG_Trend_EA والاختبار التاريخي:
-  - فريم 15 دقيقة، آخر 3 شموع مغلقة
-  - FVG صاعد: قاع الشمعة 3 > قمة الشمعة 1  (والسعر فوق EMA200)
-  - FVG هابط: قمة الشمعة 3 < قاع الشمعة 1  (والسعر تحت EMA200)
-  - الدخول: أمر معلّق عند حافة الفجوة
-  - الوقف: خلف الشمعة 1 | الهدف: ضعف المخاطرة
-  - صلاحية الإشارة: 4 ساعات
+1) FVG + الترند (فريم 15 دقيقة)
+   - FVG صاعد: قاع الشمعة 3 > قمة الشمعة 1، والسعر فوق EMA200  -> Buy Limit
+   - FVG هابط: قمة الشمعة 3 < قاع الشمعة 1، والسعر تحت EMA200  -> Sell Limit
+   - الوقف خلف الشمعة 1 | الهدف ضعف المخاطرة | صلاحية 4 ساعات
+
+2) اختراق Donchian (فريم ساعة)
+   - شراء: إغلاق ساعة فوق أعلى قمة لآخر 20 ساعة، والسعر فوق EMA200
+   - بيع: إغلاق ساعة تحت أدنى قاع لآخر 20 ساعة، والسعر تحت EMA200
+   - الدخول بسعر السوق | الوقف 2 x ATR(14)
+   - الخروج: عند إغلاق ساعة تحت أدنى قاع لآخر 10 ساعات (أو فوق أعلى قمة للبيع)
+     البوت يتابع الصفقة ويرسل لك رسالة الخروج.
 
 لا يحتاج أي مكتبة إضافية (Python 3.8 أو أحدث فقط).
 
@@ -27,11 +31,10 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-# ------------------------------------------------------------- الإعدادات
-# تُقرأ من متغيرات البيئة أو من ملف config.json بجانب السكربت
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
+# ------------------------------------------------------------- الإعدادات
 def load_config():
     cfg = {}
     path = os.path.join(HERE, "config.json")
@@ -40,27 +43,34 @@ def load_config():
             cfg = json.load(f)
 
     def get(key, default):
-        return os.environ.get(key, cfg.get(key, default))
+        v = os.environ.get(key, "")
+        return v if v != "" else cfg.get(key, default)
 
     return {
         "TELEGRAM_TOKEN": str(get("TELEGRAM_TOKEN", "")).strip(),
         "TELEGRAM_CHAT_ID": str(get("TELEGRAM_CHAT_ID", "")).strip(),
-        "BALANCE": float(get("BALANCE", 18)),            # رصيدك بالدولار
+        "BALANCE": float(get("BALANCE", 50)),            # رصيدك بالدولار
         "RISK_PCT": float(get("RISK_PCT", 1.0)),         # المخاطرة لكل صفقة %
-        "RR": float(get("RR", 2.0)),                     # العائد إلى المخاطرة
+        "RR": float(get("RR", 2.0)),                     # FVG: العائد إلى المخاطرة
         "EMA_PERIOD": int(get("EMA_PERIOD", 200)),
-        "MIN_GAP_PCT": float(get("MIN_GAP_PCT", 0.05)),  # أصغر فجوة % من السعر
-        "WAIT_HOURS": float(get("WAIT_HOURS", 4)),       # صلاحية الإشارة
-        "SKIP_WEEKENDS": str(get("SKIP_WEEKENDS", "true")).lower() == "true",
+        "MIN_GAP_PCT": float(get("MIN_GAP_PCT", 0.05)),  # FVG: أصغر فجوة % من السعر
+        "WAIT_HOURS": float(get("WAIT_HOURS", 4)),       # FVG: صلاحية الإشارة
+        "SKIP_WEEKENDS": str(get("SKIP_WEEKENDS", "true")).lower() == "true",  # FVG فقط
+        "ENABLE_FVG": str(get("ENABLE_FVG", "true")).lower() == "true",
+        "ENABLE_DONCHIAN": str(get("ENABLE_DONCHIAN", "true")).lower() == "true",
+        "DONCH_N": int(get("DONCH_N", 20)),
+        "DONCH_EXIT_N": int(get("DONCH_EXIT_N", 10)),
+        "DONCH_ATR_MULT": float(get("DONCH_ATR_MULT", 2.0)),
         "MIN_LOT": float(get("MIN_LOT", 0.01)),          # أصغر لوت عند Exness
         "LOT_STEP": float(get("LOT_STEP", 0.01)),
         "STATE_FILE": str(get("STATE_FILE", os.path.join(HERE, "state.json"))),
     }
 
 
-TF_SEC = 15 * 60
+M15 = 15 * 60
+H1 = 60 * 60
 ALGIERS = timezone(timedelta(hours=1))
-UA = {"User-Agent": "fvg-signal-bot/1.0"}
+UA = {"User-Agent": "btc-signal-bot/2.0"}
 
 
 # ------------------------------------------------------------- البيانات
@@ -70,14 +80,14 @@ def http_json(url, timeout=20):
         return json.loads(r.read().decode("utf-8"))
 
 
-def candles_coinbase(n_pages=2):
-    """Coinbase BTC-USD 15m candles, oldest -> newest. Each page = 300 bars."""
+def candles_coinbase(gran, n_pages=2):
+    """Coinbase BTC-USD candles, oldest -> newest. Each page = 300 bars."""
     out = {}
     end = int(time.time())
     for _ in range(n_pages):
-        start = end - 300 * TF_SEC
+        start = end - 300 * gran
         q = urllib.parse.urlencode({
-            "granularity": TF_SEC,
+            "granularity": gran,
             "start": datetime.fromtimestamp(start, timezone.utc).isoformat(),
             "end": datetime.fromtimestamp(end, timezone.utc).isoformat(),
         })
@@ -88,15 +98,16 @@ def candles_coinbase(n_pages=2):
     return [out[k] for k in sorted(out)]
 
 
-def candles_binance():
-    """Binance BTCUSDT 15m candles (fallback)."""
-    rows = http_json("https://data-api.binance.vision/api/v3/klines?symbol=BTCUSDT&interval=15m&limit=1000")
+def candles_binance(gran):
+    interval = {M15: "15m", H1: "1h"}[gran]
+    rows = http_json("https://data-api.binance.vision/api/v3/klines?symbol=BTCUSDT&interval="
+                     + interval + "&limit=1000")
     return [{"t": int(k[0]) // 1000, "o": float(k[1]), "h": float(k[2]), "l": float(k[3]), "c": float(k[4])}
             for k in rows]
 
 
-def get_candles():
-    for name, fn in (("Coinbase", candles_coinbase), ("Binance", candles_binance)):
+def get_candles(gran):
+    for name, fn in (("Coinbase", lambda: candles_coinbase(gran)), ("Binance", lambda: candles_binance(gran))):
         try:
             c = fn()
             if len(c) > 250:
@@ -106,12 +117,12 @@ def get_candles():
     raise RuntimeError("no market data available")
 
 
-def closed_only(candles, now=None):
+def closed_only(candles, gran, now=None):
     now = now or time.time()
-    return [c for c in candles if c["t"] + TF_SEC <= now]
+    return [c for c in candles if c["t"] + gran <= now]
 
 
-# ------------------------------------------------------------- القاعدة
+# ------------------------------------------------------------- مؤشرات
 def ema(values, period):
     """Same as pandas ewm(span=period, adjust=True)."""
     alpha = 2.0 / (period + 1.0)
@@ -123,9 +134,23 @@ def ema(values, period):
     return out
 
 
+def atr_wilder(c, n=14):
+    """Same as pandas ewm(alpha=1/n, adjust=False) on true range."""
+    out, prev = [], None
+    for i, x in enumerate(c):
+        if i == 0:
+            tr = x["h"] - x["l"]
+        else:
+            pc = c[i - 1]["c"]
+            tr = max(x["h"] - x["l"], abs(x["h"] - pc), abs(x["l"] - pc))
+        prev = tr if prev is None else prev + (tr - prev) / n
+        out.append(prev)
+    return out
+
+
+# ------------------------------------------------------------- استراتيجية 1: FVG
 def find_signal(c, i, ema_vals, cfg):
-    """Check the FVG formed by bars i-2, i-1, i (bar i just closed).
-    Returns a signal dict or None."""
+    """FVG formed by bars i-2, i-1, i (bar i just closed)."""
     if i < 2:
         return None
     b1, b3 = c[i - 2], c[i]
@@ -152,6 +177,41 @@ def find_signal(c, i, ema_vals, cfg):
             "gap": gap, "ema": e, "close": close, "bar_t": b3["t"]}
 
 
+# ------------------------------------------------------------- استراتيجية 2: Donchian
+def donchian_entry(c, i, ema_vals, atr_vals, cfg):
+    """Breakout on 1h bar i close. Returns 1 (buy), -1 (sell) or 0."""
+    n = cfg["DONCH_N"]
+    if i < n:
+        return 0
+    hi = max(x["h"] for x in c[i - n:i])
+    lo = min(x["l"] for x in c[i - n:i])
+    if c[i]["c"] > hi and c[i]["c"] > ema_vals[i]:
+        return 1
+    if c[i]["c"] < lo and c[i]["c"] < ema_vals[i]:
+        return -1
+    return 0
+
+
+def donchian_exit_level(c, i, side, cfg):
+    """Trailing exit level used for the close of bar i."""
+    n = cfg["DONCH_EXIT_N"]
+    window = c[max(0, i - n):i]
+    return min(x["l"] for x in window) if side == 1 else max(x["h"] for x in window)
+
+
+def donchian_step(c, i, pos, cfg):
+    """Manage an open position on closed bar i.
+    Returns (event, price): ('sl', price) / ('exit', price) / (None, None)."""
+    side = pos["side"]
+    if (side == 1 and c[i]["l"] <= pos["sl"]) or (side == -1 and c[i]["h"] >= pos["sl"]):
+        return "sl", pos["sl"]
+    lvl = donchian_exit_level(c, i, side, cfg)
+    if (side == 1 and c[i]["c"] < lvl) or (side == -1 and c[i]["c"] > lvl):
+        return "exit", c[i]["c"]
+    return None, None
+
+
+# ------------------------------------------------------------- اللوت
 def lot_size(risk_price, cfg):
     """Exness BTCUSDm: 1.00 lot = 1 BTC, so loss = lot * price distance."""
     risk_money = cfg["BALANCE"] * cfg["RISK_PCT"] / 100.0
@@ -159,6 +219,17 @@ def lot_size(risk_price, cfg):
     lots = math.floor((risk_money / risk_price) / step) * step
     min_risk = cfg["MIN_LOT"] * risk_price
     return round(lots, 2), risk_money, min_risk
+
+
+def lot_lines(risk, cfg):
+    lots, risk_money, min_risk = lot_size(risk, cfg)
+    if lots >= cfg["MIN_LOT"]:
+        return ["💰 اللوت المناسب لرصيد {}$ ومخاطرة {:g}%: {:.2f}".format(fmt(cfg["BALANCE"]), cfg["RISK_PCT"], lots),
+                "   الخسارة إن ضُرب الوقف ≈ {:.2f}$".format(lots * risk)]
+    pct = 100.0 * min_risk / cfg["BALANCE"] if cfg["BALANCE"] > 0 else 0
+    return ["⚠️ قاعدة {:g}% = {:.2f}$ فقط، وأصغر لوت 0.01 يخاطر بـ {:.2f}$ ({:.0f}% من رصيدك).".format(
+                cfg["RISK_PCT"], risk_money, min_risk, pct),
+            "   حسب قواعدك: لا تدخل هذه الصفقة بالحساب الحقيقي. سجّلها كتدريب أو نفّذها على الديمو."]
 
 
 # ------------------------------------------------------------- تيليغرام
@@ -184,13 +255,17 @@ def local(ts):
     return datetime.fromtimestamp(ts, ALGIERS)
 
 
+FOOTER = ["",
+          "تحقق من أخبار أمريكا القوية (CPI / FOMC / NFP) خلال 30 دقيقة قبل الدخول.",
+          "إشارة فنية فقط، القرار لك. ضع الوقف مع الدخول دائماً."]
+
+
 def build_message(s, cfg, source):
-    bar_close = local(s["bar_t"] + TF_SEC)
+    bar_close = local(s["bar_t"] + M15)
     expires = bar_close + timedelta(hours=cfg["WAIT_HOURS"])
-    lots, risk_money, min_risk = lot_size(s["risk"], cfg)
     head = "🟢 إشارة شراء (Buy Limit)" if s["side"] == "BUY" else "🔴 إشارة بيع (Sell Limit)"
     lines = [
-        head + " | BTCUSD | M15",
+        head + " | FVG | BTCUSD | M15",
         "",
         "📍 الدخول: " + fmt(s["entry"]),
         "🛑 الوقف: " + fmt(s["sl"]) + "  (المسافة " + fmt(s["risk"]) + "$)",
@@ -200,25 +275,45 @@ def build_message(s, cfg, source):
         "FVG: " + fmt(s["gap"][0]) + " - " + fmt(s["gap"][1]) + " | EMA200: " + fmt(s["ema"]),
         "",
     ]
-    if lots >= cfg["MIN_LOT"]:
-        lines.append("💰 اللوت المناسب لرصيد {}$ ومخاطرة {:g}%: {:.2f}".format(
-            fmt(cfg["BALANCE"]), cfg["RISK_PCT"], lots))
-        lines.append("   الخسارة إن ضُرب الوقف ≈ {:.2f}$".format(lots * s["risk"]))
-    else:
-        pct = 100.0 * min_risk / cfg["BALANCE"] if cfg["BALANCE"] > 0 else 0
-        lines.append("⚠️ قاعدة {:g}% = {:.2f}$ فقط، وأصغر لوت 0.01 يخاطر بـ {:.2f}$ ({:.0f}% من رصيدك).".format(
-            cfg["RISK_PCT"], risk_money, min_risk, pct))
-        lines.append("   حسب قواعدك: لا تدخل هذه الصفقة بالحساب الحقيقي. سجّلها كتدريب أو نفّذها على الديمو.")
-    wd = bar_close.weekday()
-    if wd >= 5:
+    lines += lot_lines(s["risk"], cfg)
+    if bar_close.weekday() >= 5:
         lines.append("⚠️ ويكند: السيولة ضعيفة والإشارات أقل موثوقية.")
-    lines += [
-        "",
-        "تحقق من أخبار أمريكا القوية (CPI / FOMC / NFP) خلال 30 دقيقة قبل الدخول.",
-        "السعر من " + source + " وقد يختلف قليلاً عن Exness.",
-        "إشارة فنية فقط، القرار لك. ضع الوقف مع الدخول دائماً.",
-    ]
+    lines += FOOTER + ["السعر من " + source + " وقد يختلف قليلاً عن Exness."]
     return "\n".join(lines)
+
+
+def build_donch_entry(pos, exit_lvl, cfg, source):
+    buy = pos["side"] == 1
+    head = "🚀 اختراق صاعد: شراء الآن بسعر السوق" if buy else "🔻 اختراق هابط: بيع الآن بسعر السوق"
+    lines = [
+        head + " | Donchian | BTCUSD | H1",
+        "",
+        "📍 السعر الآن تقريباً: " + fmt(pos["entry"]),
+        "🛑 الوقف: " + fmt(pos["sl"]) + "  (المسافة " + fmt(pos["risk"]) + "$ = 2×ATR)",
+        "🎯 لا يوجد هدف ثابت. سأتابع الصفقة وأرسل لك رسالة الخروج عندما تُغلق شمعة ساعة "
+        + ("تحت أدنى قاع" if buy else "فوق أعلى قمة") + " لآخر 10 ساعات (الآن: " + fmt(exit_lvl) + ").",
+        "   هذا المستوى يتحرك مع السعر، فاترك الربح يكبر ولا تغلق مبكراً.",
+        "",
+    ]
+    lines += lot_lines(pos["risk"], cfg)
+    if local(pos["bar_t"] + H1).weekday() >= 5:
+        lines.append("⚠️ ويكند: السيولة ضعيفة والإشارات أقل موثوقية.")
+    lines += ["", "ℹ️ هذه الاستراتيجية تربح حوالي 31% من الصفقات فقط، لكن الصفقات الرابحة أكبر بكثير."]
+    lines += FOOTER + ["السعر من " + source + " وقد يختلف قليلاً عن Exness."]
+    return "\n".join(lines)
+
+
+def build_donch_close(pos, event, price):
+    sgn = pos["side"]
+    r = sgn * (price - pos["entry"]) / pos["risk"]
+    kind = "شراء" if sgn == 1 else "بيع"
+    if event == "sl":
+        head = "🛑 صفقة الاختراق (" + kind + " من " + fmt(pos["entry"]) + ") وصلت إلى الوقف " + fmt(price)
+        tail = "إن كان الوقف موضوعاً فقد أُغلقت تلقائياً. إن لم يكن، أغلقها الآن."
+    else:
+        head = "🔔 أغلق صفقة الاختراق الآن (" + kind + " من " + fmt(pos["entry"]) + ")"
+        tail = "شمعة الساعة أغلقت " + ("تحت" if sgn == 1 else "فوق") + " مستوى الخروج. السعر الآن ≈ " + fmt(price)
+    return "\n".join([head, tail, "النتيجة التقريبية: {:+.1f}R (قبل السبريد)".format(r)])
 
 
 # ------------------------------------------------------------- الحالة
@@ -236,9 +331,9 @@ def save_state(cfg, st):
 
 
 # ------------------------------------------------------------- الفحص
-def check_once(cfg, st):
-    source, candles = get_candles()
-    c = closed_only(candles)
+def check_fvg(cfg, st):
+    source, candles = get_candles(M15)
+    c = closed_only(candles, M15)
     ev = ema([x["c"] for x in c], cfg["EMA_PERIOD"])
     sent = 0
     # check the last 2 closed bars, in case a scheduled run was late or skipped
@@ -246,9 +341,9 @@ def check_once(cfg, st):
         s = find_signal(c, i, ev, cfg)
         if not s or s["bar_t"] <= st.get("last_signal_bar", 0):
             continue
-        if time.time() - (s["bar_t"] + TF_SEC) > cfg["WAIT_HOURS"] * 3600:
+        if time.time() - (s["bar_t"] + M15) > cfg["WAIT_HOURS"] * 3600:
             continue
-        if cfg["SKIP_WEEKENDS"] and local(s["bar_t"] + TF_SEC).weekday() >= 5:
+        if cfg["SKIP_WEEKENDS"] and local(s["bar_t"] + M15).weekday() >= 5:
             print("weekend signal skipped", local(s["bar_t"]))
             st["last_signal_bar"] = s["bar_t"]
             continue
@@ -258,15 +353,86 @@ def check_once(cfg, st):
             sent += 1
         st["last_signal_bar"] = s["bar_t"]
     last = c[-1]
-    print("checked {} | last closed bar {} | close {} | EMA {}".format(
+    print("FVG checked {} | last closed bar {} | close {} | EMA {}".format(
         source, local(last["t"]).strftime("%Y-%m-%d %H:%M"), fmt(last["c"]), fmt(ev[-1])))
     return sent
+
+
+def donchian_process(c, ev, av, cfg, st, start_t, notify):
+    """Process closed 1h bars with t > start_t in order: manage an open position,
+    otherwise look for a new breakout. notify(kind, payload) sends messages."""
+    pos = st.get("donch_pos")
+    for i in range(len(c)):
+        if c[i]["t"] <= start_t:
+            continue
+        if pos:
+            if c[i]["t"] > pos["bar_t"]:
+                event, price = donchian_step(c, i, pos, cfg)
+                if event:
+                    notify("close", (pos, event, price, c[i]["t"]))
+                    pos = None
+                    continue      # like the backtest: a new entry is looked for from the next bar
+        if not pos:
+            side = donchian_entry(c, i, ev, av, cfg)
+            if side != 0:
+                entry = c[i]["c"]   # executed at next open ≈ this close
+                risk = cfg["DONCH_ATR_MULT"] * av[i]
+                pos = {"side": side, "entry": entry, "sl": entry - side * risk, "risk": risk, "bar_t": c[i]["t"]}
+                win = c[i + 1 - cfg["DONCH_EXIT_N"]:i + 1]      # level checked at the next bar's close
+                lvl = min(x["l"] for x in win) if side == 1 else max(x["h"] for x in win)
+                notify("open", (pos, lvl))
+        st["donch_last_t"] = c[i]["t"]
+    st["donch_pos"] = pos
+    return pos
+
+
+def check_donchian(cfg, st):
+    source, candles = get_candles(H1)
+    c = closed_only(candles, H1)
+    ev = ema([x["c"] for x in c], cfg["EMA_PERIOD"])
+    av = atr_wilder(c, 14)
+    if "donch_last_t" not in st:
+        # first run: start watching from now, do not replay history
+        st["donch_last_t"] = c[-1]["t"]
+        st["donch_pos"] = None
+        print("Donchian initialised at", local(c[-1]["t"]))
+        return
+    start_t = max(st["donch_last_t"], c[-1]["t"] - 24 * H1)
+
+    def notify(kind, payload):
+        if kind == "open":
+            pos, lvl = payload
+            msg = build_donch_entry(pos, lvl, cfg, source)
+        else:
+            pos, event, price, _ = payload
+            msg = build_donch_close(pos, event, price)
+        print(msg)
+        send_telegram(cfg, msg)
+
+    pos = donchian_process(c, ev, av, cfg, st, start_t, notify)
+    print("Donchian checked {} | last 1h bar {} | close {} | position {}".format(
+        source, local(c[-1]["t"]).strftime("%Y-%m-%d %H:%M"), fmt(c[-1]["c"]),
+        "none" if not pos else ("BUY" if pos["side"] == 1 else "SELL") + " from " + fmt(pos["entry"])))
+
+
+def check_once(cfg, st):
+    if cfg["ENABLE_FVG"]:
+        try:
+            check_fvg(cfg, st)
+        except Exception as e:  # noqa: BLE001
+            print("FVG error:", e)
+    if cfg["ENABLE_DONCHIAN"]:
+        try:
+            check_donchian(cfg, st)
+        except Exception as e:  # noqa: BLE001
+            print("Donchian error:", e)
 
 
 def main():
     cfg = load_config()
     if "--test" in sys.argv:
-        ok = send_telegram(cfg, "✅ بوت إشارات FVG يعمل. رصيد الحساب في الإعدادات: {}$".format(fmt(cfg["BALANCE"])))
+        ok = send_telegram(cfg, "✅ بوت إشارات البيتكوين يعمل (FVG + Donchian). الرصيد في الإعدادات: {}$".format(
+            fmt(cfg["BALANCE"])))
         print("sent" if ok else "not sent")
         return
     st = load_state(cfg)
@@ -274,16 +440,12 @@ def main():
         check_once(cfg, st)
         save_state(cfg, st)
         return
-    send_telegram(cfg, "✅ بوت إشارات FVG بدأ العمل (BTC | M15)")
+    send_telegram(cfg, "✅ بوت إشارات البيتكوين بدأ العمل (FVG M15 + Donchian H1)")
     while True:
-        try:
-            check_once(cfg, st)
-            save_state(cfg, st)
-        except Exception as e:  # noqa: BLE001
-            print("error:", e)
-        # wake up ~20 seconds after the next 15-minute close
+        check_once(cfg, st)
+        save_state(cfg, st)
         now = time.time()
-        nxt = (int(now // TF_SEC) + 1) * TF_SEC + 20
+        nxt = (int(now // M15) + 1) * M15 + 20
         time.sleep(max(30, nxt - now))
 
 
