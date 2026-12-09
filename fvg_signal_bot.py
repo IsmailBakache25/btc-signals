@@ -592,8 +592,7 @@ def short_result(name, side, entry, usd, f="{:.2f}"):
     kind = "شراء" if side == 1 else "بيع"
     if usd > 0:
         return "✅ {}: صفقة {} من {} أُغلقت على ربح ≈ +{:.2f}$ بأصغر لوت (0.01) 🎯".format(name, kind, f.format(entry), usd)
-    return "❌ {}: صفقة {} من {} أُغلقت على خسارة ≈ {:.2f}$ بأصغر لوت (0.01). الوقف حمى رأس المال.".format(
-        name, kind, f.format(entry), usd)
+    return ""                                   # losses are not posted in the channel (Ismail's choice)
 
 
 # ------------------------------------------------------------- فلتر الأخبار
