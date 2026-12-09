@@ -357,7 +357,8 @@ def check_gold(cfg, st):
         msg = build_gold_message(s, cfg)
         print(msg)
         send_telegram(cfg, msg)
-        add_track(st, "gold", s, M5, cfg["GOLD_WAIT_BARS"], cfg["GOLD_TP"] / cfg["GOLD_SL"], cfg["GOLD_SL"] * 100 * 0.01)
+        add_track(st, "gold", s, M5, cfg["GOLD_WAIT_BARS"], cfg["GOLD_TP"] / cfg["GOLD_SL"], cfg["GOLD_SL"] * 100 * 0.01,
+                  fvg_context(c, i, s["side"], ev))
     track_update(cfg, st, "gold", c)
     if first:
         st["last_gold_bar"] = max(st.get("last_gold_bar", 0), c[-1]["t"])
@@ -585,21 +586,55 @@ NAMES = {"gold": "ذهب FVG M5", "btc_fvg": "بيتكوين FVG", "btc_donch": 
 EXPECTED_WIN = {"gold": 35, "btc_fvg": 35, "btc_donch": 31, "gold_d1h": 34, "eth_d1h": 30}
 
 
-def add_track(st, strat, s, gran, wait_bars, rr, usd_per_r):
-    st.setdefault("tracked", []).append({
+CTX_KEYS = ["hour", "weekday", "session", "sweep", "disp_atr", "gap_atr", "ema_dist_atr",
+            "pd_pos", "ema_slope", "atr", "bars_to_fill", "mfe_R", "mae_R"]
+
+
+def fvg_context(c, i, side, ev):
+    """Market conditions at the moment of an FVG signal (bar i just closed). Used later to learn why trades win or lose."""
+    sd = side if isinstance(side, int) else (1 if side == "BUY" else -1)
+    a = atr_wilder(c[max(0, i - 300):i + 1])[-1]
+    t = local(c[i]["t"] + (c[i]["t"] - c[i - 1]["t"]))
+    h = t.hour
+    session = "asia" if h < 9 else "london" if h < 14 else "newyork" if h < 19 else "late"
+    # liquidity sweep: in the last 6 bars, a bar broke the 50-bar low (buy) / high (sell) and closed back inside
+    sweep = 0
+    for j in range(max(51, i - 6), i + 1):
+        lo = min(x["l"] for x in c[j - 50:j]); hi = max(x["h"] for x in c[j - 50:j])
+        if (sd == 1 and c[j]["l"] < lo and c[j]["c"] > lo) or (sd == -1 and c[j]["h"] > hi and c[j]["c"] < hi):
+            sweep = 1
+            break
+    b1, b2, b3 = c[i - 2], c[i - 1], c[i]
+    gap = (b3["l"] - b1["h"]) if sd == 1 else (b1["l"] - b3["h"])
+    win = c[max(0, i - 50):i + 1]
+    lo, hi = min(x["l"] for x in win), max(x["h"] for x in win)
+    entry = b3["l"] if sd == 1 else b3["h"]
+    return {"hour": h, "weekday": t.weekday(), "session": session, "sweep": sweep,
+            "disp_atr": round((b2["h"] - b2["l"]) / a, 2) if a else "",
+            "gap_atr": round(gap / a, 2) if a else "",
+            "ema_dist_atr": round(sd * (b3["c"] - ev[i]) / a, 2) if a else "",
+            "pd_pos": round((entry - lo) / (hi - lo), 2) if hi > lo else "",
+            "ema_slope": round(sd * (ev[i] - ev[i - 20]) / a, 2) if a and i >= 20 else "",
+            "atr": round(a, 2)}
+
+
+def add_track(st, strat, s, gran, wait_bars, rr, usd_per_r, ctx=None):
+    st.setdefault("tracked", []).append({"ctx": ctx or {}, "gran": gran,
         "strat": strat, "side": s["side"] if isinstance(s["side"], int) else (1 if s["side"] == "BUY" else -1),
         "entry": s["entry"], "sl": s["sl"], "tp": s["tp"], "bar_t": s["bar_t"], "last_t": s["bar_t"],
         "expire_t": s["bar_t"] + wait_bars * gran, "filled": False, "rr": rr, "usd": usd_per_r})
 
 
-def log_result(strat, side, entry, sl, tp, result, r, usd, t):
+def log_result(strat, side, entry, sl, tp, result, r, usd, t, ctx=None):
     new = not os.path.exists(RESULTS_FILE)
+    ctx = ctx or {}
     with open(RESULTS_FILE, "a", encoding="utf-8") as f:
         if new:
-            f.write("time_algiers,strategy,side,entry,sl,tp,result,R,usd_at_0.01_lot\n")
-        f.write("{},{},{},{:.2f},{:.2f},{},{},{:.2f},{:.2f}\n".format(
+            f.write("time_algiers,strategy,side,entry,sl,tp,result,R,usd_at_0.01_lot," + ",".join(CTX_KEYS) + "\n")
+        f.write("{},{},{},{:.2f},{:.2f},{},{},{:.2f},{:.2f},{}\n".format(
             local(t).strftime("%Y-%m-%d %H:%M"), strat, "BUY" if side == 1 else "SELL",
-            entry, sl, "" if tp is None else "{:.2f}".format(tp), result, r, usd))
+            entry, sl, "" if tp is None else "{:.2f}".format(tp), result, r, usd,
+            ",".join(str(ctx.get(k, "")) for k in CTX_KEYS)))
 
 
 def read_results():
@@ -640,9 +675,15 @@ def track_update(cfg, st, strat, c):
                     done = ("expired", 0.0, b["t"]); break
                 if (b["l"] <= it["entry"]) if sd == 1 else (b["h"] >= it["entry"]):
                     it["filled"] = True
+                    it["fill_t"] = b["t"]
                     if (b["l"] <= it["sl"]) if sd == 1 else (b["h"] >= it["sl"]):
                         done = ("loss", -1.0, b["t"]); break
             else:
+                risk = abs(it["entry"] - it["sl"]) or 1
+                fav = ((b["h"] - it["entry"]) if sd == 1 else (it["entry"] - b["l"])) / risk
+                adv = ((it["entry"] - b["l"]) if sd == 1 else (b["h"] - it["entry"])) / risk
+                it["mfe"] = max(it.get("mfe", 0.0), fav)
+                it["mae"] = max(it.get("mae", 0.0), adv)
                 if (b["l"] <= it["sl"]) if sd == 1 else (b["h"] >= it["sl"]):
                     done = ("loss", -1.0, b["t"]); break
                 if (b["h"] >= it["tp"]) if sd == 1 else (b["l"] <= it["tp"]):
@@ -653,7 +694,12 @@ def track_update(cfg, st, strat, c):
             continue
         result, r, t = done
         kind = "شراء" if sd == 1 else "بيع"
-        log_result(strat, sd, it["entry"], it["sl"], it["tp"], result, r, r * it["usd"], t)
+        ctx = dict(it.get("ctx", {}))
+        if it.get("fill_t"):
+            ctx["bars_to_fill"] = int((it["fill_t"] - it["bar_t"]) // it.get("gran", 300))
+        ctx["mfe_R"] = round(it.get("mfe", 0.0), 2)
+        ctx["mae_R"] = round(it.get("mae", 0.0), 2)
+        log_result(strat, sd, it["entry"], it["sl"], it["tp"], result, r, r * it["usd"], t, ctx)
         if result == "expired":
             msg = "📌 الاستراتيجية: " + NAMES[strat] + "\n" + "⌛ إشارة {} ({} معلّق عند {:.2f}) انتهت دون تنفيذ. ألغِ الأمر المعلّق إن كان ما زال موجوداً.".format(
                 NAMES[strat], kind, it["entry"])
@@ -720,7 +766,8 @@ def check_fvg(cfg, st):
         if send_telegram(cfg, msg):
             sent += 1
         st["last_signal_bar"] = s["bar_t"]
-        add_track(st, "btc_fvg", s, M15, int(cfg["WAIT_HOURS"] * 3600 // M15), cfg["RR"], s["risk"] * 0.01)
+        add_track(st, "btc_fvg", s, M15, int(cfg["WAIT_HOURS"] * 3600 // M15), cfg["RR"], s["risk"] * 0.01,
+                  fvg_context(c, i, s["side"], ev))
     track_update(cfg, st, "btc_fvg", c)
     last = c[-1]
     print("FVG checked {} | last closed bar {} | close {} | EMA {}".format(
