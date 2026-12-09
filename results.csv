@@ -1,0 +1,2 @@
+time_algiers,strategy,side,entry,sl,tp,result,R,usd_at_0.01_lot,hour,weekday,session,sweep,disp_atr,gap_atr,ema_dist_atr,pd_pos,ema_slope,atr,bars_to_fill,mfe_R,mae_R
+2026-12-09 19:05,gold,BUY,3784.58,3779.58,3794.58,loss,-1.00,-5.00,18,2,newyork,0,1.11,0.31,2.07,0.22,0.45,3.86,2,0.09,1.32
