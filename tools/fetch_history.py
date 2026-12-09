@@ -1,18 +1,32 @@
 """Download hourly history from Twelve Data (free key) into data/<SYMBOL>.csv.
 Runs on GitHub Actions with the TWELVEDATA_API_KEY secret. Used only for strategy research."""
-import csv, json, os, time, urllib.parse, urllib.request
+import csv, json, os, time, urllib.error, urllib.parse, urllib.request
 
-KEY = os.environ["TWELVEDATA_API_KEY"]
+KEY = os.environ.get("TWELVEDATA_API_KEY", "")
 SYMBOLS = os.environ.get("SYMBOLS", "XAU/USD,XAG/USD,EUR/USD,GBP/USD,USD/JPY,AUD/USD,GBP/JPY,ETH/USD,WTI/USD").split(",")
 START = os.environ.get("START", "2022-01-01")
 OUT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data")
 os.makedirs(OUT, exist_ok=True)
+LOG = open(os.path.join(OUT, "_log.txt"), "w")
+
+
+def log(*a):
+    line = " ".join(str(x) for x in a)
+    print(line); LOG.write(line + "\n"); LOG.flush()
+
+
+log("key present:", bool(KEY), "length", len(KEY))
 
 
 def get(params):
     q = urllib.parse.urlencode(dict(params, apikey=KEY))
-    with urllib.request.urlopen("https://api.twelvedata.com/time_series?" + q, timeout=60) as r:
-        return json.loads(r.read().decode())
+    try:
+        with urllib.request.urlopen("https://api.twelvedata.com/time_series?" + q, timeout=60) as r:
+            return json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        return {"status": "error", "message": "HTTP %s %s" % (e.code, e.read()[:200])}
+    except Exception as e:  # noqa: BLE001
+        return {"status": "error", "message": repr(e)}
 
 
 for sym in SYMBOLS:
@@ -24,7 +38,7 @@ for sym in SYMBOLS:
         d = get(p)
         time.sleep(9)                       # free plan: max 8 requests per minute
         if d.get("status") != "ok":
-            print(sym, "stop:", str(d.get("message", d))[:150])
+            log(sym, "stop:", str(d.get("message", d))[:150])
             break
         vals = d.get("values", [])
         new = 0
@@ -32,7 +46,7 @@ for sym in SYMBOLS:
             if v["datetime"] not in rows:
                 rows[v["datetime"]] = v; new += 1
         oldest = vals[-1]["datetime"] if vals else None
-        print(sym, "page", page, "bars", len(vals), "new", new, "oldest", oldest)
+        log(sym, "page", page, "bars", len(vals), "new", new, "oldest", oldest)
         if not vals or new == 0 or oldest <= START:
             break
         end = oldest
@@ -42,4 +56,4 @@ for sym in SYMBOLS:
             w = csv.writer(f); w.writerow(["datetime", "open", "high", "low", "close"])
             for k in sorted(rows):
                 v = rows[k]; w.writerow([k, v["open"], v["high"], v["low"], v["close"]])
-        print("saved", fn, len(rows))
+        log("saved", fn, len(rows))
