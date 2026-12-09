@@ -24,6 +24,7 @@ BTC signal bot -> Telegram. Two strategies, same rules as the 2022-2026 backtest
 
 import bisect
 import json
+import subprocess
 import math
 import os
 import sys
@@ -581,6 +582,43 @@ def check_once(cfg, st):
             print("Gold error:", e)
 
 
+def push_state(cfg):
+    """On GitHub Actions: commit and push state.json so the next run continues from it."""
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        return
+    try:
+        path = os.path.relpath(cfg["STATE_FILE"], HERE)
+        if not subprocess.run(["git", "status", "--porcelain", path], cwd=HERE,
+                              capture_output=True, text=True).stdout.strip():
+            return
+        for cmd in (["git", "config", "user.name", "signal-bot"],
+                    ["git", "config", "user.email", "signal-bot@users.noreply.github.com"],
+                    ["git", "add", path],
+                    ["git", "commit", "-q", "-m", "update state"],
+                    ["git", "pull", "-q", "--rebase", "origin", "main"],
+                    ["git", "push", "-q", "origin", "HEAD:main"]):
+            subprocess.run(cmd, cwd=HERE, check=True, capture_output=True, text=True, timeout=60)
+    except Exception as e:  # noqa: BLE001
+        print("state push failed:", e)
+
+
+def run_loop(cfg, st, minutes):
+    """Check every 5 minutes (30 s after each 5-minute close) until the time is up."""
+    deadline = time.time() + minutes * 60
+    while True:
+        before = json.dumps(st, sort_keys=True, default=str)
+        check_once(cfg, st)
+        save_state(cfg, st)
+        if json.dumps(st, sort_keys=True, default=str) != before:
+            push_state(cfg)
+        now = time.time()
+        nxt = (int(now // M5) + 1) * M5 + 30
+        if nxt > deadline:
+            break
+        time.sleep(max(10, nxt - now))
+        sys.stdout.flush()
+
+
 def main():
     cfg = load_config()
     if "--test" in sys.argv:
@@ -593,13 +631,11 @@ def main():
         check_once(cfg, st)
         save_state(cfg, st)
         return
-    send_telegram(cfg, "✅ بوت إشارات البيتكوين بدأ العمل (FVG M15 + Donchian H1)")
-    while True:
-        check_once(cfg, st)
-        save_state(cfg, st)
-        now = time.time()
-        nxt = (int(now // M15) + 1) * M15 + 20
-        time.sleep(max(30, nxt - now))
+    if "--loop-minutes" in sys.argv:
+        run_loop(cfg, st, float(sys.argv[sys.argv.index("--loop-minutes") + 1]))
+        return
+    send_telegram(cfg, "✅ بوت الإشارات بدأ العمل على هذا الجهاز")
+    run_loop(cfg, st, 10 ** 9)
 
 
 if __name__ == "__main__":
