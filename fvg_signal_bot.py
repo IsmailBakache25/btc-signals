@@ -380,6 +380,10 @@ def check_gold(cfg, st):
         if touched:
             print("gold setup already filled before the bot saw it, skipped", local(s["bar_t"]))
             continue
+        nb = news_block(st)
+        if nb:
+            print("gold FVG signal skipped (news):", nb)
+            continue
         msg = build_gold_message(s, cfg)
         print(msg)
         send_telegram(cfg, msg)
@@ -437,6 +441,10 @@ def check_gold_brk(cfg, st, c, ev):
         hh = max(b["h"] for b in c[i - n:i]); ll = min(b["l"] for b in c[i - n:i])
         side = 1 if (x["c"] > hh and x["c"] > ev[i]) else -1 if (x["c"] < ll and x["c"] < ev[i]) else 0
         if side == 0 or first or busy:
+            continue
+        nb = news_block(st)
+        if nb:
+            print("gold breakout skipped (news):", nb)
             continue
         d = 3 * a[i]
         e = x["c"]
@@ -522,6 +530,12 @@ def check_markets(cfg, st):
                 else:
                     head = "🔔 أغلق صفقة " + name + " الآن (" + kind_ + " من " + f.format(pos["entry"]) + "). السعر ≈ " + f.format(price)
                 msg = "📌 الاستراتيجية: " + NAMES[key] + "\n" + head + "\nالنتيجة التقريبية: {:+.1f}R ≈ {:+.2f}$ بلوت 0.01\n".format(r, usd) + tally_line(key)
+                print(msg)
+                send_telegram(cfg, msg, ("🔔 " + NAMES[key] + ": أغلقوا الصفقة الآن.\n" if event != "sl" else "") + short_result(NAMES[key], pos["side"], pos["entry"], usd, f))
+                return
+            nb = news_block(st)
+            if nb:
+                msg += "\n\n" + NEWS_LINE.format(nb)
             print(msg)
             send_telegram(cfg, msg)
 
@@ -562,14 +576,67 @@ def channel_text(text):
     return text
 
 
-def send_telegram(cfg, text):
+def send_telegram(cfg, text, chan=None):
+    """text goes to Ismail. The channel gets `chan` (None = same text, "" = nothing)."""
     if not cfg["TELEGRAM_TOKEN"] or not cfg["TELEGRAM_CHAT_ID"]:
         print("[telegram not configured]\n" + text)
         return False
     ok = _tg_send(cfg, cfg["TELEGRAM_CHAT_ID"], text)
-    for ch in [x.strip() for x in cfg.get("TELEGRAM_CHANNEL", "").split(",") if x.strip()]:
-        _tg_send(cfg, ch, channel_text(text))
+    ctext = channel_text(text) if chan is None else chan
+    if ctext:
+        for ch in [x.strip() for x in cfg.get("TELEGRAM_CHANNEL", "").split(",") if x.strip()]:
+            _tg_send(cfg, ch, ctext)
     return ok
+
+
+def short_result(name, side, entry, usd, f="{:.2f}"):
+    """Short result for the channel: how much the trade made or lost at the smallest lot."""
+    kind = "شراء" if side == 1 else "بيع"
+    if usd > 0:
+        return "✅ {}: صفقة {} من {} أُغلقت على ربح ≈ +{:.2f}$ بأصغر لوت (0.01) 🎯".format(name, kind, f.format(entry), usd)
+    return "❌ {}: صفقة {} من {} أُغلقت على خسارة ≈ {:.2f}$ بأصغر لوت (0.01). الوقف حمى رأس المال.".format(
+        name, kind, f.format(entry), usd)
+
+
+# ------------------------------------------------------------- فلتر الأخبار
+NEWS_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
+NEWS_FALLBACK = [(1796842800, "FOMC Statement")]          # 2026-12-09 19:00 UTC
+
+
+def news_events(st):
+    """High-impact USD events this week (ForexFactory calendar), cached for 6 hours."""
+    nw = st.get("news", {})
+    if time.time() - nw.get("fetched", 0) > 6 * 3600:
+        try:
+            req = urllib.request.Request(NEWS_URL, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                data = json.loads(r.read().decode())
+            ev = []
+            for x in data:
+                if x.get("country") == "USD" and x.get("impact") == "High":
+                    try:
+                        ev.append([int(datetime.fromisoformat(x["date"]).timestamp()), x.get("title", "")])
+                    except Exception:  # noqa: BLE001
+                        pass
+            nw = {"fetched": time.time(), "events": ev}
+            print("news: {} high-impact USD events this week".format(len(ev)))
+        except Exception as e:  # noqa: BLE001
+            print("news calendar error:", e)
+            nw = {"fetched": time.time() - 5 * 3600, "events": nw.get("events", [])}   # retry in ~1 hour
+        st["news"] = nw
+    return [tuple(x) for x in nw.get("events", [])] + NEWS_FALLBACK
+
+
+def news_block(st, t=None, minutes=30):
+    """Title and local time of a strong US news event within +-30 minutes of t (default: now), else None."""
+    t = time.time() if t is None else t
+    for ts, title in news_events(st):
+        if abs(ts - t) <= minutes * 60:
+            return "{} ({} بتوقيت الجزائر)".format(title, local(ts).strftime("%H:%M"))
+    return None
+
+
+NEWS_LINE = "⚠️ خبر أمريكي قوي قريب: {}. حسب القاعدة: لا دخول قبل الخبر بـ30 دقيقة ولا بعده بـ30 دقيقة."
 
 
 def fmt(p):
@@ -797,7 +864,11 @@ def track_update(cfg, st, strat, c):
         if line and result != "expired":
             msg += "\n" + line
         print(msg)
-        send_telegram(cfg, msg)
+        if result == "expired":
+            chan = "⌛ {}: الأمر المعلّق ({} عند {:.2f}) انتهى دون تنفيذ. ألغوه إن كان ما زال موجوداً.".format(NAMES[strat], kind, it["entry"])
+        else:
+            chan = short_result(NAMES[strat], sd, it["entry"], r * it["usd"])
+        send_telegram(cfg, msg, chan)
     st["tracked"] = keep
 
 
@@ -843,6 +914,11 @@ def check_fvg(cfg, st):
             continue
         if cfg["SKIP_WEEKENDS"] and local(s["bar_t"] + M15).weekday() >= 5:
             print("weekend signal skipped", local(s["bar_t"]))
+            st["last_signal_bar"] = s["bar_t"]
+            continue
+        nb = news_block(st)
+        if nb:
+            print("BTC FVG signal skipped (news):", nb)
             st["last_signal_bar"] = s["bar_t"]
             continue
         msg = build_message(s, cfg, source)
@@ -910,6 +986,13 @@ def check_donchian(cfg, st):
             log_result("btc_donch", pos["side"], pos["entry"], pos["sl"], None,
                        "win" if r > 0 else "loss", r, r * pos["risk"] * 0.01, t)
             msg = build_donch_close(pos, event, price) + "\n" + tally_line("btc_donch")
+            print(msg)
+            send_telegram(cfg, msg, ("🔔 بيتكوين Donchian: أغلقوا الصفقة الآن.\n" if event != "sl" else "")
+                          + short_result("بيتكوين Donchian", pos["side"], pos["entry"], r * pos["risk"] * 0.01, "{:,.0f}"))
+            return
+        nb = news_block(st)
+        if nb:
+            msg += "\n\n" + NEWS_LINE.format(nb)
         print(msg)
         send_telegram(cfg, msg)
 
