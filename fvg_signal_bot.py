@@ -64,6 +64,7 @@ def load_config():
         "DONCH_EXIT_N": int(get("DONCH_EXIT_N", 10)),
         "DONCH_ATR_MULT": float(get("DONCH_ATR_MULT", 2.0)),
         "ENABLE_GOLD": str(get("ENABLE_GOLD", "true")).lower() == "true",
+        "ENABLE_GOLD_BRK": str(get("ENABLE_GOLD_BRK", "true")).lower() == "true",
         "TWELVEDATA_API_KEY": str(get("TWELVEDATA_API_KEY", "")).strip(),
         "GOLD_SL": float(get("GOLD_SL", 5.0)),           # وقف ثابت بالدولار
         "GOLD_TP": float(get("GOLD_TP", 10.0)),          # هدف ثابت بالدولار
@@ -360,6 +361,11 @@ def check_gold(cfg, st):
         add_track(st, "gold", s, M5, cfg["GOLD_WAIT_BARS"], cfg["GOLD_TP"] / cfg["GOLD_SL"], cfg["GOLD_SL"] * 100 * 0.01,
                   fvg_context(c, i, s["side"], ev))
     track_update(cfg, st, "gold", c)
+    if cfg["ENABLE_GOLD_BRK"]:
+        try:
+            check_gold_brk(cfg, st, c, ev)
+        except Exception as e:  # noqa: BLE001
+            print("Gold breakout error:", e)
     if first:
         st["last_gold_bar"] = max(st.get("last_gold_bar", 0), c[-1]["t"])
     print("Gold checked | last 5m bar {} | close {:.2f} | EMA {:.2f} | 1h trend {}".format(
@@ -385,6 +391,51 @@ def td_hourly(cfg, symbol):
         t = int(datetime.strptime(v["datetime"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp())
         out.append({"t": t, "o": float(v["open"]), "h": float(v["high"]), "l": float(v["low"]), "c": float(v["close"])})
     return out
+
+
+def check_gold_brk(cfg, st, c, ev):
+    """Gold M5 breakout: close above the highest high (below the lowest low) of the previous 20 bars, with EMA200.
+    Market entry, stop 3xATR(14), target 2x the stop. One trade at a time."""
+    n = 20
+    # Twelve Data keeps near-flat gold bars over the weekend; they would shrink ATR and the stop, so drop them (UTC Sat/Sun)
+    c = [x for x in c if time.gmtime(x["t"]).tm_wday < 5]
+    ev = ema([x["c"] for x in c], cfg["EMA_PERIOD"])
+    a = atr_wilder(c)
+    last_done = st.get("last_brk_bar", 0)
+    first = last_done == 0
+    busy = any(it["strat"] == "gold_brk" for it in st.get("tracked", []))
+    for i in range(max(n + 1, len(c) - 3), len(c)):
+        x = c[i]
+        if x["t"] <= last_done:
+            continue
+        st["last_brk_bar"] = x["t"]
+        hh = max(b["h"] for b in c[i - n:i]); ll = min(b["l"] for b in c[i - n:i])
+        side = 1 if (x["c"] > hh and x["c"] > ev[i]) else -1 if (x["c"] < ll and x["c"] < ev[i]) else 0
+        if side == 0 or first or busy:
+            continue
+        d = 3 * a[i]
+        e = x["c"]
+        s = {"side": side, "entry": e, "sl": e - side * d, "tp": e + side * 2 * d, "bar_t": x["t"]}
+        buy = side == 1
+        lines = ["📌 الاستراتيجية: ذهب اختراق M5 🧪 تجريبية",
+                 ("🚀🟡 ذهب: اختراق صاعد: شراء الآن بسعر السوق" if buy else "🔻🟡 ذهب: اختراق هابط: بيع الآن بسعر السوق") + " | XAUUSD | M5",
+                 "السعر " + ("أغلق فوق أعلى قمة" if buy else "أغلق تحت أدنى قاع") + " لآخر 20 شمعة (100 دقيقة)، ومع EMA200.",
+                 "",
+                 "📍 السعر الآن تقريباً: {:.2f}".format(e),
+                 "🛑 الوقف: {:.2f}  (المسافة {:.2f}$ = 3×ATR)".format(s["sl"], d),
+                 "🎯 الهدف: {:.2f}  ({:.2f}$ = 1:2)".format(s["tp"], 2 * d),
+                 ""]
+        lines += mk_lot_lines(d, 100.0, cfg)
+        lines += ["", "🧪 رابحة في آخر 3 أشهر (سوق اتجاهات قوية)، لكنها ضعيفة على 5 سنوات. البوت يسجّل نتيجتها. ديمو أفضل.",
+                  "السعر من Twelve Data وقد يختلف قليلاً عن Exness."] + FOOTER
+        msg = "\n".join(lines)
+        print(msg)
+        send_telegram(cfg, msg)
+        add_track(st, "gold_brk", s, M5, 1, 2.0, d * 100 * 0.01, fvg_context(c, i, side, ev))
+        it = st["tracked"][-1]
+        it["filled"] = True; it["fill_t"] = x["t"]; it["expire_t"] = x["t"] + 10 ** 9
+        busy = True
+    track_update(cfg, st, "gold_brk", c)
 
 
 def mk_lot_lines(risk, contract, cfg):
@@ -581,9 +632,9 @@ def save_state(cfg, st):
 
 # ------------------------------------------------------------- تسجيل النتائج والتقرير الأسبوعي
 RESULTS_FILE = os.path.join(HERE, "results.csv")
-NAMES = {"gold": "ذهب FVG M5", "btc_fvg": "بيتكوين FVG", "btc_donch": "بيتكوين Donchian",
+NAMES = {"gold_brk": "ذهب اختراق M5", "gold": "ذهب FVG M5", "btc_fvg": "بيتكوين FVG", "btc_donch": "بيتكوين Donchian",
          "gold_d1h": "ذهب Donchian", "eth_d1h": "إيثيريوم Donchian"}
-EXPECTED_WIN = {"gold": 35, "btc_fvg": 35, "btc_donch": 31, "gold_d1h": 34, "eth_d1h": 30}
+EXPECTED_WIN = {"gold_brk": 34, "gold": 35, "btc_fvg": 35, "btc_donch": 31, "gold_d1h": 34, "eth_d1h": 30}
 
 
 CTX_KEYS = ["hour", "weekday", "session", "sweep", "disp_atr", "gap_atr", "ema_dist_atr",
