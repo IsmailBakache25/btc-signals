@@ -314,7 +314,9 @@ def build_gold_message(s, cfg):
     buy = s["side"] == 1
     expires = local(s["bar_t"] + M5) + timedelta(minutes=5 * cfg["GOLD_WAIT_BARS"])
     lines = [
-        ("🟡🟢 ذهب: شراء معلّق (Buy Limit)" if buy else "🟡🔴 ذهب: بيع معلّق (Sell Limit)") + " | XAUUSD | M5 سكالبينج",
+        "📌 الاستراتيجية: ذهب FVG سكالبينج (M5) 🧪 تجريبية",
+        ("🟡🟢 ذهب: شراء معلّق (Buy Limit)" if buy else "🟡🔴 ذهب: بيع معلّق (Sell Limit)") + " | XAUUSD | M5",
+        "🧪 الاختبار الواقعي لم يُظهر أفضلية واضحة. البوت يسجّل نتيجتها لنحكم بعد 50 صفقة. ديمو أو 0.01 فقط.",
         "",
         "📍 الدخول: {:.2f}".format(s["entry"]),
         "🛑 الوقف: {:.2f}  (5$)".format(s["sl"]),
@@ -422,7 +424,8 @@ def check_markets(cfg, st):
             if kind == "open":
                 pos, lvl = payload
                 buy = pos["side"] == 1
-                lines = [("🚀 " if buy else "🔻 ") + name + ": اختراق " + ("صاعد: شراء الآن" if buy else "هابط: بيع الآن")
+                lines = ["📌 الاستراتيجية: " + NAMES[key] + " (H1)",
+                         ("🚀 " if buy else "🔻 ") + name + ": اختراق " + ("صاعد: شراء الآن" if buy else "هابط: بيع الآن")
                          + " بسعر السوق | Donchian | " + exsym + " | H1", "",
                          "📍 السعر الآن تقريباً: " + f.format(pos["entry"]),
                          "🛑 الوقف: " + f.format(pos["sl"]) + "  (المسافة " + f.format(pos["risk"]) + " = 2×ATR)",
@@ -442,7 +445,7 @@ def check_markets(cfg, st):
                     head = "🛑 صفقة " + name + " (" + kind_ + " من " + f.format(pos["entry"]) + ") وصلت إلى الوقف " + f.format(price)
                 else:
                     head = "🔔 أغلق صفقة " + name + " الآن (" + kind_ + " من " + f.format(pos["entry"]) + "). السعر ≈ " + f.format(price)
-                msg = head + "\nالنتيجة التقريبية: {:+.1f}R ≈ {:+.2f}$ بلوت 0.01\n".format(r, usd) + tally_line(key)
+                msg = "📌 الاستراتيجية: " + NAMES[key] + "\n" + head + "\nالنتيجة التقريبية: {:+.1f}R ≈ {:+.2f}$ بلوت 0.01\n".format(r, usd) + tally_line(key)
             print(msg)
             send_telegram(cfg, msg)
 
@@ -507,6 +510,7 @@ def build_message(s, cfg, source):
     expires = bar_close + timedelta(hours=cfg["WAIT_HOURS"])
     head = "🟢 إشارة شراء (Buy Limit)" if s["side"] == "BUY" else "🔴 إشارة بيع (Sell Limit)"
     lines = [
+        "📌 الاستراتيجية: بيتكوين FVG (M15) 🧪 تجريبية",
         head + " | FVG | BTCUSD | M15",
         "🧪 تجريبية: الاختبار الواقعي لم يُظهر أفضلية واضحة. البوت يسجّل نتيجتها لنحكم بعد 50 صفقة. يُفضّل الديمو أو 0.01 فقط.",
         "",
@@ -529,6 +533,7 @@ def build_donch_entry(pos, exit_lvl, cfg, source):
     buy = pos["side"] == 1
     head = "🚀 اختراق صاعد: شراء الآن بسعر السوق" if buy else "🔻 اختراق هابط: بيع الآن بسعر السوق"
     lines = [
+        "📌 الاستراتيجية: بيتكوين Donchian (H1)",
         head + " | Donchian | BTCUSD | H1",
         "",
         "📍 السعر الآن تقريباً: " + fmt(pos["entry"]),
@@ -556,7 +561,7 @@ def build_donch_close(pos, event, price):
     else:
         head = "🔔 أغلق صفقة الاختراق الآن (" + kind + " من " + fmt(pos["entry"]) + ")"
         tail = "شمعة الساعة أغلقت " + ("تحت" if sgn == 1 else "فوق") + " مستوى الخروج. السعر الآن ≈ " + fmt(price)
-    return "\n".join([head, tail, "النتيجة التقريبية: {:+.1f}R (قبل السبريد)".format(r)])
+    return "\n".join(["📌 الاستراتيجية: بيتكوين Donchian", head, tail, "النتيجة التقريبية: {:+.1f}R (قبل السبريد)".format(r)])
 
 
 # ------------------------------------------------------------- الحالة
@@ -575,7 +580,7 @@ def save_state(cfg, st):
 
 # ------------------------------------------------------------- تسجيل النتائج والتقرير الأسبوعي
 RESULTS_FILE = os.path.join(HERE, "results.csv")
-NAMES = {"gold": "ذهب M5", "btc_fvg": "بيتكوين FVG", "btc_donch": "بيتكوين Donchian",
+NAMES = {"gold": "ذهب FVG M5", "btc_fvg": "بيتكوين FVG", "btc_donch": "بيتكوين Donchian",
          "gold_d1h": "ذهب Donchian", "eth_d1h": "إيثيريوم Donchian"}
 EXPECTED_WIN = {"gold": 35, "btc_fvg": 35, "btc_donch": 31, "gold_d1h": 34, "eth_d1h": 30}
 
@@ -650,13 +655,13 @@ def track_update(cfg, st, strat, c):
         kind = "شراء" if sd == 1 else "بيع"
         log_result(strat, sd, it["entry"], it["sl"], it["tp"], result, r, r * it["usd"], t)
         if result == "expired":
-            msg = "⌛ إشارة {} ({} معلّق عند {:.2f}) انتهت دون تنفيذ. ألغِ الأمر المعلّق إن كان ما زال موجوداً.".format(
+            msg = "📌 الاستراتيجية: " + NAMES[strat] + "\n" + "⌛ إشارة {} ({} معلّق عند {:.2f}) انتهت دون تنفيذ. ألغِ الأمر المعلّق إن كان ما زال موجوداً.".format(
                 NAMES[strat], kind, it["entry"])
         elif result == "win":
-            msg = "✅ صفقة {} ({} من {:.2f}) وصلت الهدف {:.2f}: {:+.1f}R ≈ {:+.2f}$ بلوت 0.01".format(
+            msg = "📌 الاستراتيجية: " + NAMES[strat] + "\n" + "✅ صفقة {} ({} من {:.2f}) وصلت الهدف {:.2f}: {:+.1f}R ≈ {:+.2f}$ بلوت 0.01".format(
                 NAMES[strat], kind, it["entry"], it["tp"], r, r * it["usd"])
         else:
-            msg = "❌ صفقة {} ({} من {:.2f}) ضربت الوقف {:.2f}: −1R ≈ −{:.2f}$ بلوت 0.01".format(
+            msg = "📌 الاستراتيجية: " + NAMES[strat] + "\n" + "❌ صفقة {} ({} من {:.2f}) ضربت الوقف {:.2f}: −1R ≈ −{:.2f}$ بلوت 0.01".format(
                 NAMES[strat], kind, it["entry"], it["sl"], it["usd"])
         line = tally_line(strat)
         if line and result != "expired":
