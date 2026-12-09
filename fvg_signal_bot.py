@@ -380,11 +380,10 @@ def check_gold(cfg, st):
         if touched:
             print("gold setup already filled before the bot saw it, skipped", local(s["bar_t"]))
             continue
+        msg = build_gold_message(s, cfg)
         nb = news_block(st)
         if nb:
-            print("gold FVG signal skipped (news):", nb)
-            continue
-        msg = build_gold_message(s, cfg)
+            msg += "\n\n" + NEWS_LINE.format(nb)
         print(msg)
         send_telegram(cfg, msg)
         add_track(st, "gold", s, M5, cfg["GOLD_WAIT_BARS"], cfg["GOLD_TP"] / cfg["GOLD_SL"], cfg["GOLD_SL"] * 100 * 0.01,
@@ -442,10 +441,6 @@ def check_gold_brk(cfg, st, c, ev):
         side = 1 if (x["c"] > hh and x["c"] > ev[i]) else -1 if (x["c"] < ll and x["c"] < ev[i]) else 0
         if side == 0 or first or busy:
             continue
-        nb = news_block(st)
-        if nb:
-            print("gold breakout skipped (news):", nb)
-            continue
         d = 3 * a[i]
         e = x["c"]
         s = {"side": side, "entry": e, "sl": e - side * d, "tp": e + side * 2 * d, "bar_t": x["t"]}
@@ -465,6 +460,9 @@ def check_gold_brk(cfg, st, c, ev):
         lines += ["", "🧪 رابحة في آخر 3 أشهر (سوق اتجاهات قوية)، لكنها ضعيفة على 5 سنوات. البوت يسجّل نتيجتها.",
                   "السعر من Twelve Data وقد يختلف قليلاً عن Exness."] + FOOTER
         msg = "\n".join(lines)
+        nb = news_block(st)
+        if nb:
+            msg += "\n\n" + NEWS_LINE.format(nb)
         print(msg)
         send_telegram(cfg, msg)
         add_track(st, "gold_brk", s, M5, 1, 2.0, d * 100 * 0.01, fvg_context(c, i, side, ev))
@@ -636,7 +634,42 @@ def news_block(st, t=None, minutes=30):
     return None
 
 
-NEWS_LINE = "⚠️ خبر أمريكي قوي قريب: {}. حسب القاعدة: لا دخول قبل الخبر بـ30 دقيقة ولا بعده بـ30 دقيقة."
+NEWS_LINE = "📰 تنبيه: خبر أمريكي قوي قريب: {}. الحركة وقت الأخبار سريعة وعنيفة في الاتجاهين، والسبريد يكبر. التزموا بالوقف وبأقل لوت."
+
+NEWS_AR = {"CPI": "التضخم CPI", "Core CPI": "التضخم الأساسي", "FOMC": "الفيدرالي FOMC", "Federal Funds Rate": "قرار الفائدة الأمريكية",
+           "Non-Farm": "الوظائف NFP", "Unemployment": "البطالة", "PPI": "أسعار المنتجين PPI", "GDP": "الناتج المحلي GDP",
+           "Retail Sales": "مبيعات التجزئة", "Press Conference": "المؤتمر الصحفي", "Powell": "خطاب باول", "PCE": "التضخم PCE"}
+
+
+def news_title(title):
+    for k, v in NEWS_AR.items():
+        if k in title:
+            return v + " (" + title + ")"
+    return title
+
+
+def maybe_news(cfg, st):
+    """Morning list of today's strong US news (from 08:00 Algiers), and a reminder 30 minutes before each one."""
+    now = time.time()
+    evs = sorted(set(news_events(st)))
+    today = local(now).date()
+    if local(now).hour >= 8 and st.get("news_digest") != str(today):
+        st["news_digest"] = str(today)
+        todays = [(ts, t) for ts, t in evs if local(ts).date() == today and ts > now]
+        if todays:
+            lines = ["📰 أخبار أمريكا القوية اليوم (بتوقيت الجزائر):", ""]
+            lines += ["🕐 {}  {}".format(local(ts).strftime("%H:%M"), news_title(t)) for ts, t in todays]
+            lines += ["", "💡 وقت الخبر: الحركة عنيفة والسبريد يكبر. الوقف إجباري، وأقل لوت."]
+            send_telegram(cfg, "\n".join(lines))
+    done = st.setdefault("news_reminded", [])
+    soon = [(ts, t) for ts, t in evs if 0 < ts - now <= 30 * 60 and ts not in done]
+    if soon:
+        ts0 = soon[0][0]
+        group = [t for ts, t in soon if ts == ts0]
+        send_telegram(cfg, "⏰ بعد {} دقيقة تقريباً ({} بتوقيت الجزائر): {}\nاستعدوا: حركة قوية متوقعة. لا تنسوا الوقف.".format(
+            int((ts0 - now) // 60), local(ts0).strftime("%H:%M"), "، ".join(news_title(t) for t in group)))
+        done.append(ts0)
+        st["news_reminded"] = done[-50:]
 
 
 def fmt(p):
@@ -916,12 +949,10 @@ def check_fvg(cfg, st):
             print("weekend signal skipped", local(s["bar_t"]))
             st["last_signal_bar"] = s["bar_t"]
             continue
+        msg = build_message(s, cfg, source)
         nb = news_block(st)
         if nb:
-            print("BTC FVG signal skipped (news):", nb)
-            st["last_signal_bar"] = s["bar_t"]
-            continue
-        msg = build_message(s, cfg, source)
+            msg += "\n\n" + NEWS_LINE.format(nb)
         print(msg)
         if send_telegram(cfg, msg):
             sent += 1
@@ -1022,6 +1053,10 @@ def check_once(cfg, st):
         check_markets(cfg, st)
     except Exception as e:  # noqa: BLE001
         print("markets error:", e)
+    try:
+        maybe_news(cfg, st)
+    except Exception as e:  # noqa: BLE001
+        print("news error:", e)
     try:
         maybe_weekly_report(cfg, st)
     except Exception as e:  # noqa: BLE001
