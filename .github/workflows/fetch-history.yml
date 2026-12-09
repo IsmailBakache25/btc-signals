@@ -24,7 +24,7 @@ jobs:
           PYTHONUNBUFFERED: "1"
           SYMBOLS: "XAU/USD"
           INTERVAL: "5min"
-          START: "2026-09-01"
+          START: "2026-12-09"
         run: python tools/fetch_history.py
       - name: Save data
         run: |
