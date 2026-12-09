@@ -354,6 +354,8 @@ def check_gold(cfg, st):
         msg = build_gold_message(s, cfg)
         print(msg)
         send_telegram(cfg, msg)
+        add_track(st, "gold", s, M5, cfg["GOLD_WAIT_BARS"], cfg["GOLD_TP"] / cfg["GOLD_SL"], cfg["GOLD_SL"] * 100 * 0.01)
+    track_update(cfg, st, "gold", c)
     if first:
         st["last_gold_bar"] = max(st.get("last_gold_bar", 0), c[-1]["t"])
     print("Gold checked | last 5m bar {} | close {:.2f} | EMA {:.2f} | 1h trend {}".format(
@@ -479,6 +481,124 @@ def save_state(cfg, st):
         json.dump(st, f)
 
 
+# ------------------------------------------------------------- تسجيل النتائج والتقرير الأسبوعي
+RESULTS_FILE = os.path.join(HERE, "results.csv")
+NAMES = {"gold": "ذهب M5", "btc_fvg": "بيتكوين FVG", "btc_donch": "بيتكوين Donchian"}
+EXPECTED_WIN = {"gold": 39, "btc_fvg": 38, "btc_donch": 31}
+
+
+def add_track(st, strat, s, gran, wait_bars, rr, usd_per_r):
+    st.setdefault("tracked", []).append({
+        "strat": strat, "side": s["side"] if isinstance(s["side"], int) else (1 if s["side"] == "BUY" else -1),
+        "entry": s["entry"], "sl": s["sl"], "tp": s["tp"], "bar_t": s["bar_t"], "last_t": s["bar_t"],
+        "expire_t": s["bar_t"] + wait_bars * gran, "filled": False, "rr": rr, "usd": usd_per_r})
+
+
+def log_result(strat, side, entry, sl, tp, result, r, usd, t):
+    new = not os.path.exists(RESULTS_FILE)
+    with open(RESULTS_FILE, "a", encoding="utf-8") as f:
+        if new:
+            f.write("time_algiers,strategy,side,entry,sl,tp,result,R,usd_at_0.01_lot\n")
+        f.write("{},{},{},{:.2f},{:.2f},{},{},{:.2f},{:.2f}\n".format(
+            local(t).strftime("%Y-%m-%d %H:%M"), strat, "BUY" if side == 1 else "SELL",
+            entry, sl, "" if tp is None else "{:.2f}".format(tp), result, r, usd))
+
+
+def read_results():
+    rows = []
+    if not os.path.exists(RESULTS_FILE):
+        return rows
+    with open(RESULTS_FILE, encoding="utf-8") as f:
+        next(f, None)
+        for line in f:
+            p = line.strip().split(",")
+            if len(p) >= 9:
+                rows.append({"time": p[0], "strat": p[1], "result": p[6], "R": float(p[7]), "usd": float(p[8])})
+    return rows
+
+
+def tally_line(strat):
+    rows = [x for x in read_results() if x["strat"] == strat and x["result"] != "expired"]
+    if not rows:
+        return ""
+    w = sum(1 for x in rows if x["R"] > 0)
+    return "📊 {} منذ البداية: {} صفقة، {} رابحة ({:.0f}%)، الصافي {:+.1f}R ({:+.2f}$ بلوت 0.01)".format(
+        NAMES[strat], len(rows), w, 100.0 * w / len(rows), sum(x["R"] for x in rows), sum(x["usd"] for x in rows))
+
+
+def track_update(cfg, st, strat, c):
+    keep = []
+    for it in st.get("tracked", []):
+        if it["strat"] != strat:
+            keep.append(it)
+            continue
+        done = None
+        sd = it["side"]
+        for b in c:
+            if b["t"] <= it["last_t"]:
+                continue
+            if not it["filled"]:
+                if b["t"] > it["expire_t"]:
+                    done = ("expired", 0.0, b["t"]); break
+                if (b["l"] <= it["entry"]) if sd == 1 else (b["h"] >= it["entry"]):
+                    it["filled"] = True
+                    if (b["l"] <= it["sl"]) if sd == 1 else (b["h"] >= it["sl"]):
+                        done = ("loss", -1.0, b["t"]); break
+            else:
+                if (b["l"] <= it["sl"]) if sd == 1 else (b["h"] >= it["sl"]):
+                    done = ("loss", -1.0, b["t"]); break
+                if (b["h"] >= it["tp"]) if sd == 1 else (b["l"] <= it["tp"]):
+                    done = ("win", it["rr"], b["t"]); break
+            it["last_t"] = b["t"]
+        if not done:
+            keep.append(it)
+            continue
+        result, r, t = done
+        kind = "شراء" if sd == 1 else "بيع"
+        log_result(strat, sd, it["entry"], it["sl"], it["tp"], result, r, r * it["usd"], t)
+        if result == "expired":
+            msg = "⌛ إشارة {} ({} معلّق عند {:.2f}) انتهت دون تنفيذ. ألغِ الأمر المعلّق إن كان ما زال موجوداً.".format(
+                NAMES[strat], kind, it["entry"])
+        elif result == "win":
+            msg = "✅ صفقة {} ({} من {:.2f}) وصلت الهدف {:.2f}: {:+.1f}R ≈ {:+.2f}$ بلوت 0.01".format(
+                NAMES[strat], kind, it["entry"], it["tp"], r, r * it["usd"])
+        else:
+            msg = "❌ صفقة {} ({} من {:.2f}) ضربت الوقف {:.2f}: −1R ≈ −{:.2f}$ بلوت 0.01".format(
+                NAMES[strat], kind, it["entry"], it["sl"], it["usd"])
+        line = tally_line(strat)
+        if line and result != "expired":
+            msg += "\n" + line
+        print(msg)
+        send_telegram(cfg, msg)
+    st["tracked"] = keep
+
+
+def maybe_weekly_report(cfg, st):
+    now = local(time.time())
+    if now.weekday() != 6 or now.hour < 20:
+        return
+    tag = now.strftime("%Y-%m-%d")
+    if st.get("last_report") == tag:
+        return
+    st["last_report"] = tag
+    rows = [x for x in read_results() if x["result"] != "expired"]
+    week_start = (now - timedelta(days=7)).strftime("%Y-%m-%d %H:%M")
+    lines = ["📅 التقرير الأسبوعي للبوت", ""]
+    for strat in ("gold", "btc_fvg", "btc_donch"):
+        for label, rr in (("هذا الأسبوع", [x for x in rows if x["strat"] == strat and x["time"] >= week_start]),
+                          ("منذ البداية", [x for x in rows if x["strat"] == strat])):
+            if not rr:
+                lines.append("{} | {}: لا صفقات".format(NAMES[strat], label))
+                continue
+            w = sum(1 for x in rr if x["R"] > 0)
+            lines.append("{} | {}: {} صفقة، ربح {} ({:.0f}%، المتوقع {}%)، الصافي {:+.1f}R = {:+.2f}$ بلوت 0.01".format(
+                NAMES[strat], label, len(rr), w, 100.0 * w / len(rr), EXPECTED_WIN[strat],
+                sum(x["R"] for x in rr), sum(x["usd"] for x in rr)))
+        lines.append("")
+    lines.append("الحكم على أي استراتيجية يكون بعد 50 صفقة على الأقل. لا تغيّر القواعد بعد خسارة.")
+    send_telegram(cfg, "\n".join(lines))
+
+
 # ------------------------------------------------------------- الفحص
 def check_fvg(cfg, st):
     source, candles = get_candles(M15)
@@ -501,6 +621,8 @@ def check_fvg(cfg, st):
         if send_telegram(cfg, msg):
             sent += 1
         st["last_signal_bar"] = s["bar_t"]
+        add_track(st, "btc_fvg", s, M15, int(cfg["WAIT_HOURS"] * 3600 // M15), cfg["RR"], s["risk"] * 0.01)
+    track_update(cfg, st, "btc_fvg", c)
     last = c[-1]
     print("FVG checked {} | last closed bar {} | close {} | EMA {}".format(
         source, local(last["t"]).strftime("%Y-%m-%d %H:%M"), fmt(last["c"]), fmt(ev[-1])))
@@ -553,8 +675,11 @@ def check_donchian(cfg, st):
             pos, lvl = payload
             msg = build_donch_entry(pos, lvl, cfg, source)
         else:
-            pos, event, price, _ = payload
-            msg = build_donch_close(pos, event, price)
+            pos, event, price, t = payload
+            r = pos["side"] * (price - pos["entry"]) / pos["risk"]
+            log_result("btc_donch", pos["side"], pos["entry"], pos["sl"], None,
+                       "win" if r > 0 else "loss", r, r * pos["risk"] * 0.01, t)
+            msg = build_donch_close(pos, event, price) + "\n" + tally_line("btc_donch")
         print(msg)
         send_telegram(cfg, msg)
 
@@ -580,6 +705,10 @@ def check_once(cfg, st):
             check_gold(cfg, st)
         except Exception as e:  # noqa: BLE001
             print("Gold error:", e)
+    try:
+        maybe_weekly_report(cfg, st)
+    except Exception as e:  # noqa: BLE001
+        print("report error:", e)
 
 
 def push_state(cfg):
@@ -588,12 +717,13 @@ def push_state(cfg):
         return
     try:
         path = os.path.relpath(cfg["STATE_FILE"], HERE)
-        if not subprocess.run(["git", "status", "--porcelain", path], cwd=HERE,
+        paths = [path] + (["results.csv"] if os.path.exists(RESULTS_FILE) else [])
+        if not subprocess.run(["git", "status", "--porcelain"] + paths, cwd=HERE,
                               capture_output=True, text=True).stdout.strip():
             return
         for cmd in (["git", "config", "user.name", "signal-bot"],
                     ["git", "config", "user.email", "signal-bot@users.noreply.github.com"],
-                    ["git", "add", path],
+                    ["git", "add"] + paths,
                     ["git", "commit", "-q", "-m", "update state"],
                     ["git", "pull", "-q", "--rebase", "origin", "main"],
                     ["git", "push", "-q", "origin", "HEAD:main"]):
