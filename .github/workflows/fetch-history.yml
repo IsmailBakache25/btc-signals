@@ -22,6 +22,9 @@ jobs:
         env:
           TWELVEDATA_API_KEY: ${{ secrets.TWELVEDATA_API_KEY }}
           PYTHONUNBUFFERED: "1"
+          SYMBOLS: "XAU/USD"
+          INTERVAL: "5min"
+          START: "2026-09-01"
         run: python tools/fetch_history.py
       - name: Save data
         run: |

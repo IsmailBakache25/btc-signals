@@ -5,6 +5,7 @@ import csv, json, os, time, urllib.error, urllib.parse, urllib.request
 KEY = os.environ.get("TWELVEDATA_API_KEY", "")
 SYMBOLS = os.environ.get("SYMBOLS", "XAU/USD,XAG/USD,EUR/USD,GBP/USD,USD/JPY,AUD/USD,GBP/JPY,ETH/USD,WTI/USD").split(",")
 START = os.environ.get("START", "2022-01-01")
+INTERVAL = os.environ.get("INTERVAL", "1h")
 OUT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data")
 os.makedirs(OUT, exist_ok=True)
 LOG = open(os.path.join(OUT, "_log.txt"), "w")
@@ -32,7 +33,7 @@ def get(params):
 for sym in SYMBOLS:
     rows, end = {}, None
     for page in range(12):
-        p = {"symbol": sym, "interval": "1h", "outputsize": 5000, "timezone": "UTC", "order": "DESC"}
+        p = {"symbol": sym, "interval": INTERVAL, "outputsize": 5000, "timezone": "UTC", "order": "DESC"}
         if end:
             p["end_date"] = end
         d = get(p)
@@ -51,7 +52,7 @@ for sym in SYMBOLS:
             break
         end = oldest
     if rows:
-        fn = os.path.join(OUT, sym.replace("/", "") + ".csv")
+        fn = os.path.join(OUT, sym.replace("/", "") + ("" if INTERVAL == "1h" else "_" + INTERVAL) + ".csv")
         with open(fn, "w", newline="") as f:
             w = csv.writer(f); w.writerow(["datetime", "open", "high", "low", "close"])
             for k in sorted(rows):
