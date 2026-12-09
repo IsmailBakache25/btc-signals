@@ -69,6 +69,7 @@ def load_config():
         "GOLD_TP": float(get("GOLD_TP", 10.0)),          # هدف ثابت بالدولار
         "GOLD_MIN_GAP_PCT": float(get("GOLD_MIN_GAP_PCT", 0.01)),
         "GOLD_WAIT_BARS": int(get("GOLD_WAIT_BARS", 48)),  # 48 x 5 دقائق = 4 ساعات
+        "DONCH_MARKETS": [x.strip() for x in str(get("DONCH_MARKETS", "gold_d1h,eth_d1h")).split(",") if x.strip()],
         "MIN_LOT": float(get("MIN_LOT", 0.01)),          # أصغر لوت عند Exness
         "LOT_STEP": float(get("LOT_STEP", 0.01)),
         "STATE_FILE": str(get("STATE_FILE", os.path.join(HERE, "state.json"))),
@@ -362,6 +363,96 @@ def check_gold(cfg, st):
         local(c[-1]["t"]).strftime("%Y-%m-%d %H:%M"), c[-1]["c"], ev[-1], trend_at(state, c[-1]["t"])))
 
 
+# ------------------------------------------------------------- استراتيجية 4: Donchian ساعة على أسواق أخرى (Twelve Data)
+MARKETS = {
+    # key: (Twelve Data symbol, name, Exness symbol, decimals, contract size per 1.00 lot, expected win %)
+    "gold_d1h": ("XAU/USD", "ذهب", "XAUUSDm", 2, 100.0, 34),
+    "eth_d1h": ("ETH/USD", "إيثيريوم", "ETHUSDm", 2, 1.0, 30),
+}
+
+
+def td_hourly(cfg, symbol):
+    q = urllib.parse.urlencode({"symbol": symbol, "interval": "1h", "outputsize": 600, "timezone": "UTC",
+                                "order": "ASC", "apikey": cfg["TWELVEDATA_API_KEY"]})
+    d = http_json("https://api.twelvedata.com/time_series?" + q, timeout=30)
+    if d.get("status") != "ok":
+        raise RuntimeError("Twelve Data: " + str(d.get("message", d))[:200])
+    out = []
+    for v in d["values"]:
+        t = int(datetime.strptime(v["datetime"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp())
+        out.append({"t": t, "o": float(v["open"]), "h": float(v["high"]), "l": float(v["low"]), "c": float(v["close"])})
+    return out
+
+
+def mk_lot_lines(risk, contract, cfg):
+    per_lot = risk * contract
+    risk_money = cfg["BALANCE"] * cfg["RISK_PCT"] / 100.0
+    lots = math.floor(risk_money / per_lot / cfg["LOT_STEP"]) * cfg["LOT_STEP"]
+    if lots >= cfg["MIN_LOT"]:
+        return ["💰 اللوت المناسب لرصيد {}$ ومخاطرة {:g}%: {:.2f} (الخسارة إن ضُرب الوقف ≈ {:.2f}$)".format(
+            fmt(cfg["BALANCE"]), cfg["RISK_PCT"], lots, lots * per_lot)]
+    m = cfg["MIN_LOT"] * per_lot
+    return ["⚠️ قاعدة {:g}% = {:.2f}$ فقط، وأصغر لوت 0.01 يخاطر بـ {:.2f}$ ({:.0f}% من رصيدك). الأفضل الديمو.".format(
+        cfg["RISK_PCT"], risk_money, m, 100.0 * m / max(cfg["BALANCE"], 1e-9))]
+
+
+def check_markets(cfg, st):
+    if not cfg["TWELVEDATA_API_KEY"]:
+        return
+    now = time.time()
+    hour = int(now // H1)
+    for key, (sym, name, exsym, dec, contract, exp_win) in MARKETS.items():
+        if key not in cfg["DONCH_MARKETS"]:
+            continue
+        ms = st.setdefault("mk", {}).setdefault(key, {})
+        if ms.get("fetched_h", 0) >= hour or now - hour * H1 < 90:
+            continue                                   # only once per hour, 90 s after the hourly close
+        c = closed_only(td_hourly(cfg, sym), H1)
+        ms["fetched_h"] = hour
+        ev = ema([x["c"] for x in c], cfg["EMA_PERIOD"])
+        av = atr_wilder(c, 14)
+        if "donch_last_t" not in ms:
+            ms["donch_last_t"] = c[-1]["t"]; ms["donch_pos"] = None
+            print(name, "Donchian initialised at", local(c[-1]["t"]))
+            continue
+        start_t = max(ms["donch_last_t"], c[-1]["t"] - 24 * H1)
+        f = "{:,.%df}" % dec
+
+        def notify(kind, payload, key=key, name=name, exsym=exsym, contract=contract, exp_win=exp_win, f=f):
+            if kind == "open":
+                pos, lvl = payload
+                buy = pos["side"] == 1
+                lines = [("🚀 " if buy else "🔻 ") + name + ": اختراق " + ("صاعد: شراء الآن" if buy else "هابط: بيع الآن")
+                         + " بسعر السوق | Donchian | " + exsym + " | H1", "",
+                         "📍 السعر الآن تقريباً: " + f.format(pos["entry"]),
+                         "🛑 الوقف: " + f.format(pos["sl"]) + "  (المسافة " + f.format(pos["risk"]) + " = 2×ATR)",
+                         "🎯 لا يوجد هدف ثابت. سأرسل لك رسالة الخروج عندما تُغلق شمعة ساعة "
+                         + ("تحت أدنى قاع" if buy else "فوق أعلى قمة") + " لآخر 10 ساعات (الآن: " + f.format(lvl) + ").", ""]
+                lines += mk_lot_lines(pos["risk"], contract, cfg)
+                lines += ["", "ℹ️ هذه الاستراتيجية تربح حوالي {}% من الصفقات، لكن الرابحة أكبر بكثير. لا تغلق مبكراً.".format(exp_win)]
+                lines += FOOTER
+                msg = "\n".join(lines)
+            else:
+                pos, event, price, t = payload
+                r = pos["side"] * (price - pos["entry"]) / pos["risk"]
+                usd = r * pos["risk"] * contract * 0.01
+                log_result(key, pos["side"], pos["entry"], pos["sl"], None, "win" if r > 0 else "loss", r, usd, t)
+                kind_ = "شراء" if pos["side"] == 1 else "بيع"
+                if event == "sl":
+                    head = "🛑 صفقة " + name + " (" + kind_ + " من " + f.format(pos["entry"]) + ") وصلت إلى الوقف " + f.format(price)
+                else:
+                    head = "🔔 أغلق صفقة " + name + " الآن (" + kind_ + " من " + f.format(pos["entry"]) + "). السعر ≈ " + f.format(price)
+                msg = head + "\nالنتيجة التقريبية: {:+.1f}R ≈ {:+.2f}$ بلوت 0.01\n".format(r, usd) + tally_line(key)
+            print(msg)
+            send_telegram(cfg, msg)
+
+        pos = donchian_process(c, ev, av, cfg, ms, start_t, notify)
+        print("{} Donchian checked | last 1h bar {} | close {} | position {}".format(
+            name, local(c[-1]["t"]).strftime("%Y-%m-%d %H:%M"), f.format(c[-1]["c"]),
+            "none" if not pos else ("BUY" if pos["side"] == 1 else "SELL") + " from " + f.format(pos["entry"])))
+        time.sleep(8)                                  # Twelve Data free plan: max 8 requests per minute
+
+
 # ------------------------------------------------------------- اللوت
 def lot_size(risk_price, cfg):
     """Exness BTCUSDm: 1.00 lot = 1 BTC, so loss = lot * price distance."""
@@ -484,8 +575,9 @@ def save_state(cfg, st):
 
 # ------------------------------------------------------------- تسجيل النتائج والتقرير الأسبوعي
 RESULTS_FILE = os.path.join(HERE, "results.csv")
-NAMES = {"gold": "ذهب M5", "btc_fvg": "بيتكوين FVG", "btc_donch": "بيتكوين Donchian"}
-EXPECTED_WIN = {"gold": 39, "btc_fvg": 38, "btc_donch": 31}
+NAMES = {"gold": "ذهب M5", "btc_fvg": "بيتكوين FVG", "btc_donch": "بيتكوين Donchian",
+         "gold_d1h": "ذهب Donchian", "eth_d1h": "إيثيريوم Donchian"}
+EXPECTED_WIN = {"gold": 35, "btc_fvg": 35, "btc_donch": 31, "gold_d1h": 34, "eth_d1h": 30}
 
 
 def add_track(st, strat, s, gran, wait_bars, rr, usd_per_r):
@@ -585,7 +677,8 @@ def maybe_weekly_report(cfg, st):
     rows = [x for x in read_results() if x["result"] != "expired"]
     week_start = (now - timedelta(days=7)).strftime("%Y-%m-%d %H:%M")
     lines = ["📅 التقرير الأسبوعي للبوت", ""]
-    for strat in ("gold", "btc_fvg", "btc_donch"):
+    used = {x["strat"] for x in read_results()}
+    for strat in [k for k in NAMES if k in used or k in ("btc_donch",)]:
         for label, rr in (("هذا الأسبوع", [x for x in rows if x["strat"] == strat and x["time"] >= week_start]),
                           ("منذ البداية", [x for x in rows if x["strat"] == strat])):
             if not rr:
@@ -706,6 +799,10 @@ def check_once(cfg, st):
             check_gold(cfg, st)
         except Exception as e:  # noqa: BLE001
             print("Gold error:", e)
+    try:
+        check_markets(cfg, st)
+    except Exception as e:  # noqa: BLE001
+        print("markets error:", e)
     try:
         maybe_weekly_report(cfg, st)
     except Exception as e:  # noqa: BLE001
