@@ -574,11 +574,18 @@ def channel_text(text):
     return text
 
 
+TRAINING_LINE = ("🎓 البوت في طور التدريب: يجرّب الاستراتيجيات، ويتعلّم من كل صفقة، ويصحّح أخطاءه ويتطوّر باستمرار. "
+                 "ادخلوا بأقل لوت أو على حساب ديمو.")
+
+
 def send_telegram(cfg, text, chan=None):
     """text goes to Ismail. The channel gets `chan` (None = same text, "" = nothing)."""
     if not cfg["TELEGRAM_TOKEN"] or not cfg["TELEGRAM_CHAT_ID"]:
         print("[telegram not configured]\n" + text)
         return False
+    if "🔎 لماذا هذه الصفقة؟" in text:            # entry signals: say the bot is in training
+        first, _, rest = text.partition("\n")
+        text = first + "\n" + TRAINING_LINE + "\n" + rest
     ok = _tg_send(cfg, cfg["TELEGRAM_CHAT_ID"], text)
     ctext = channel_text(text) if chan is None else chan
     if ctext:
