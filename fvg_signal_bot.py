@@ -417,6 +417,7 @@ def build_message(s, cfg, source):
     head = "🟢 إشارة شراء (Buy Limit)" if s["side"] == "BUY" else "🔴 إشارة بيع (Sell Limit)"
     lines = [
         head + " | FVG | BTCUSD | M15",
+        "🧪 تجريبية: الاختبار الواقعي لم يُظهر أفضلية واضحة. البوت يسجّل نتيجتها لنحكم بعد 50 صفقة. يُفضّل الديمو أو 0.01 فقط.",
         "",
         "📍 الدخول: " + fmt(s["entry"]),
         "🛑 الوقف: " + fmt(s["sl"]) + "  (المسافة " + fmt(s["risk"]) + "$)",

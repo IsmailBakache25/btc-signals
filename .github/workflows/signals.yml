@@ -42,8 +42,9 @@ jobs:
           BALANCE: ${{ vars.BALANCE || '50' }}
           RISK_PCT: ${{ vars.RISK_PCT || '1' }}
           SKIP_WEEKENDS: ${{ vars.SKIP_WEEKENDS || 'true' }}
-          # FVG signals (BTC M15 + gold M5) paused on 2026-12-09: a stricter re-test showed no real edge
-          ENABLE_FVG: ${{ vars.ENABLE_FVG || 'false' }}
+          # BTC FVG kept ON at the user's request (experimental: stricter re-test showed no clear edge, results are tracked)
+          # Gold M5 scalping paused on 2026-12-09 until a gold strategy proves itself
+          ENABLE_FVG: ${{ vars.ENABLE_FVG || 'true' }}
           ENABLE_GOLD: ${{ vars.ENABLE_GOLD || 'false' }}
           PYTHONUNBUFFERED: "1"
         run: |
