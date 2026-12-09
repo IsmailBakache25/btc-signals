@@ -51,6 +51,7 @@ def load_config():
     return {
         "TELEGRAM_TOKEN": str(get("TELEGRAM_TOKEN", "")).strip(),
         "TELEGRAM_CHAT_ID": str(get("TELEGRAM_CHAT_ID", "")).strip(),
+        "TELEGRAM_CHANNEL": str(get("TELEGRAM_CHANNEL", "")).strip(),
         "BALANCE": float(get("BALANCE", 50)),            # رصيدك بالدولار
         "RISK_PCT": float(get("RISK_PCT", 1.0)),         # المخاطرة لكل صفقة %
         "RR": float(get("RR", 2.0)),                     # FVG: العائد إلى المخاطرة
@@ -530,18 +531,38 @@ def lot_lines(risk, cfg):
 
 
 # ------------------------------------------------------------- تيليغرام
-def send_telegram(cfg, text):
-    if not cfg["TELEGRAM_TOKEN"] or not cfg["TELEGRAM_CHAT_ID"]:
-        print("[telegram not configured]\n" + text)
-        return False
-    data = urllib.parse.urlencode({"chat_id": cfg["TELEGRAM_CHAT_ID"], "text": text}).encode()
+def _tg_send(cfg, chat_id, text):
+    data = urllib.parse.urlencode({"chat_id": chat_id, "text": text}).encode()
     url = "https://api.telegram.org/bot{}/sendMessage".format(cfg["TELEGRAM_TOKEN"])
     try:
         with urllib.request.urlopen(urllib.request.Request(url, data=data), timeout=20) as r:
             return r.status == 200
     except Exception as e:  # noqa: BLE001
-        print("telegram error:", e)
+        print("telegram error ({}):".format("channel" if chat_id != cfg["TELEGRAM_CHAT_ID"] else "private"), e)
         return False
+
+
+def channel_text(text):
+    """Same signal for the channel, without the lines about Ismail's own balance."""
+    out, added = [], False
+    for line in text.split("\n"):
+        if line.startswith("💰") or line.startswith("⚠️ قاعدة") or "يكبر الحساب" in line:
+            if not added:
+                out.append("💰 اختر اللوت بحيث لا تتجاوز خسارة الوقف 1% من رصيدك.")
+                added = True
+            continue
+        out.append(line)
+    return "\n".join(out)
+
+
+def send_telegram(cfg, text):
+    if not cfg["TELEGRAM_TOKEN"] or not cfg["TELEGRAM_CHAT_ID"]:
+        print("[telegram not configured]\n" + text)
+        return False
+    ok = _tg_send(cfg, cfg["TELEGRAM_CHAT_ID"], text)
+    for ch in [x.strip() for x in cfg.get("TELEGRAM_CHANNEL", "").split(",") if x.strip()]:
+        _tg_send(cfg, ch, channel_text(text))
+    return ok
 
 
 def fmt(p):
