@@ -298,18 +298,15 @@ def gold_setup(c, i, ev, state, cfg):
             "tp": entry + side * cfg["GOLD_TP"], "bar_t": b3["t"], "ema": ev[i]}
 
 
+def risk_lines(loss_min_lot):
+    """General risk advice for everyone who reads the signal (no personal balance)."""
+    return ["💰 بأصغر لوت (0.01): الخسارة إن ضُرب الوقف ≈ {:.2f}$".format(loss_min_lot),
+            "⚠️ ادخلوا بأقل لوت، ولا تخاطروا بأكثر من 1–2% من رأس المال في الصفقة. الحساب الصغير: الديمو أفضل."]
+
+
 def gold_lot_lines(cfg):
     """Exness XAUUSDm: 1.00 lot = 100 oz, so 0.01 lot loses 1$ per 1$ move."""
-    risk_money = cfg["BALANCE"] * cfg["RISK_PCT"] / 100.0
-    per_lot = cfg["GOLD_SL"] * 100.0
-    lots = math.floor(risk_money / per_lot / cfg["LOT_STEP"]) * cfg["LOT_STEP"]
-    if lots >= cfg["MIN_LOT"]:
-        return ["💰 اللوت المناسب لرصيد {}$ ومخاطرة {:g}%: {:.2f}".format(fmt(cfg["BALANCE"]), cfg["RISK_PCT"], lots),
-                "   الخسارة إن ضُرب الوقف ≈ {:.2f}$".format(lots * per_lot)]
-    min_risk = cfg["MIN_LOT"] * per_lot
-    return ["⚠️ قاعدة {:g}% = {:.2f}$ فقط، وأصغر لوت 0.01 يخاطر بـ {:.2f}$ ({:.0f}% من رصيدك).".format(
-                cfg["RISK_PCT"], risk_money, min_risk, 100.0 * min_risk / max(cfg["BALANCE"], 1e-9)),
-            "   حسب قواعدك: الأفضل تنفيذها على الديمو حتى يكبر الحساب."]
+    return risk_lines(cfg["GOLD_SL"] * 100.0 * cfg["MIN_LOT"])
 
 
 def build_gold_message(s, cfg):
@@ -318,7 +315,7 @@ def build_gold_message(s, cfg):
     lines = [
         "📌 الاستراتيجية: ذهب FVG سكالبينج (M5) 🧪 تجريبية",
         ("🟡🟢 ذهب: شراء معلّق (Buy Limit)" if buy else "🟡🔴 ذهب: بيع معلّق (Sell Limit)") + " | XAUUSD | M5",
-        "🧪 الاختبار الواقعي لم يُظهر أفضلية واضحة. البوت يسجّل نتيجتها لنحكم بعد 50 صفقة. ديمو أو 0.01 فقط.",
+        "🧪 الاختبار الواقعي لم يُظهر أفضلية واضحة. البوت يسجّل نتيجتها لنحكم بعد 50 صفقة. ادخلوا بأقل لوت.",
         "",
         "📍 الدخول: {:.2f}".format(s["entry"]),
         "🛑 الوقف: {:.2f}  (5$)".format(s["sl"]),
@@ -331,7 +328,7 @@ def build_gold_message(s, cfg):
     lines += gold_lot_lines(cfg)
     lines += ["", "⚠️ لا تأخذ هدفاً أصغر من 10$: في الاختبار، الهدف الصغير (3$) كان خاسراً.",
               "تحقق من أخبار أمريكا القوية (CPI / FOMC / NFP) خلال 30 دقيقة قبل الدخول.",
-              "السعر من Twelve Data وقد يختلف قليلاً عن Exness. إشارة فنية فقط، القرار لك."]
+              "السعر من Twelve Data وقد يختلف قليلاً عن Exness. إشارة فنية فقط وليست نصيحة مالية، القرار لكل متداول."]
     return "\n".join(lines)
 
 
@@ -427,7 +424,7 @@ def check_gold_brk(cfg, st, c, ev):
                  "🎯 الهدف: {:.2f}  ({:.2f}$ = 1:2)".format(s["tp"], 2 * d),
                  ""]
         lines += mk_lot_lines(d, 100.0, cfg)
-        lines += ["", "🧪 رابحة في آخر 3 أشهر (سوق اتجاهات قوية)، لكنها ضعيفة على 5 سنوات. البوت يسجّل نتيجتها. ديمو أفضل.",
+        lines += ["", "🧪 رابحة في آخر 3 أشهر (سوق اتجاهات قوية)، لكنها ضعيفة على 5 سنوات. البوت يسجّل نتيجتها.",
                   "السعر من Twelve Data وقد يختلف قليلاً عن Exness."] + FOOTER
         msg = "\n".join(lines)
         print(msg)
@@ -440,15 +437,7 @@ def check_gold_brk(cfg, st, c, ev):
 
 
 def mk_lot_lines(risk, contract, cfg):
-    per_lot = risk * contract
-    risk_money = cfg["BALANCE"] * cfg["RISK_PCT"] / 100.0
-    lots = math.floor(risk_money / per_lot / cfg["LOT_STEP"]) * cfg["LOT_STEP"]
-    if lots >= cfg["MIN_LOT"]:
-        return ["💰 اللوت المناسب لرصيد {}$ ومخاطرة {:g}%: {:.2f} (الخسارة إن ضُرب الوقف ≈ {:.2f}$)".format(
-            fmt(cfg["BALANCE"]), cfg["RISK_PCT"], lots, lots * per_lot)]
-    m = cfg["MIN_LOT"] * per_lot
-    return ["⚠️ قاعدة {:g}% = {:.2f}$ فقط، وأصغر لوت 0.01 يخاطر بـ {:.2f}$ ({:.0f}% من رصيدك). الأفضل الديمو.".format(
-        cfg["RISK_PCT"], risk_money, m, 100.0 * m / max(cfg["BALANCE"], 1e-9))]
+    return risk_lines(risk * contract * cfg["MIN_LOT"])
 
 
 def check_markets(cfg, st):
@@ -482,7 +471,7 @@ def check_markets(cfg, st):
                          + " بسعر السوق | Donchian | " + exsym + " | H1", "",
                          "📍 السعر الآن تقريباً: " + f.format(pos["entry"]),
                          "🛑 الوقف: " + f.format(pos["sl"]) + "  (المسافة " + f.format(pos["risk"]) + " = 2×ATR)",
-                         "🎯 لا يوجد هدف ثابت. سأرسل لك رسالة الخروج عندما تُغلق شمعة ساعة "
+                         "🎯 لا يوجد هدف ثابت. سيرسل البوت رسالة الخروج عندما تُغلق شمعة ساعة "
                          + ("تحت أدنى قاع" if buy else "فوق أعلى قمة") + " لآخر 10 ساعات (الآن: " + f.format(lvl) + ").", ""]
                 lines += mk_lot_lines(pos["risk"], contract, cfg)
                 lines += ["", "ℹ️ هذه الاستراتيجية تربح حوالي {}% من الصفقات، لكن الرابحة أكبر بكثير. لا تغلق مبكراً.".format(exp_win)]
@@ -520,14 +509,7 @@ def lot_size(risk_price, cfg):
 
 
 def lot_lines(risk, cfg):
-    lots, risk_money, min_risk = lot_size(risk, cfg)
-    if lots >= cfg["MIN_LOT"]:
-        return ["💰 اللوت المناسب لرصيد {}$ ومخاطرة {:g}%: {:.2f}".format(fmt(cfg["BALANCE"]), cfg["RISK_PCT"], lots),
-                "   الخسارة إن ضُرب الوقف ≈ {:.2f}$".format(lots * risk)]
-    pct = 100.0 * min_risk / cfg["BALANCE"] if cfg["BALANCE"] > 0 else 0
-    return ["⚠️ قاعدة {:g}% = {:.2f}$ فقط، وأصغر لوت 0.01 يخاطر بـ {:.2f}$ ({:.0f}% من رصيدك).".format(
-                cfg["RISK_PCT"], risk_money, min_risk, pct),
-            "   حسب قواعدك: لا تدخل هذه الصفقة بالحساب الحقيقي. سجّلها كتدريب أو نفّذها على الديمو."]
+    return risk_lines(risk * cfg["MIN_LOT"])
 
 
 # ------------------------------------------------------------- تيليغرام
@@ -543,16 +525,7 @@ def _tg_send(cfg, chat_id, text):
 
 
 def channel_text(text):
-    """Same signal for the channel, without the lines about Ismail's own balance."""
-    out, added = [], False
-    for line in text.split("\n"):
-        if line.startswith("💰") or line.startswith("⚠️ قاعدة") or "يكبر الحساب" in line:
-            if not added:
-                out.append("💰 اختر اللوت بحيث لا تتجاوز خسارة الوقف 1% من رصيدك.")
-                added = True
-            continue
-        out.append(line)
-    return "\n".join(out)
+    return text
 
 
 def send_telegram(cfg, text):
@@ -575,7 +548,7 @@ def local(ts):
 
 FOOTER = ["",
           "تحقق من أخبار أمريكا القوية (CPI / FOMC / NFP) خلال 30 دقيقة قبل الدخول.",
-          "إشارة فنية فقط، القرار لك. ضع الوقف مع الدخول دائماً."]
+          "إشارة فنية فقط وليست نصيحة مالية، القرار لكل متداول. ضع الوقف مع الدخول دائماً."]
 
 
 def build_message(s, cfg, source):
@@ -585,7 +558,7 @@ def build_message(s, cfg, source):
     lines = [
         "📌 الاستراتيجية: بيتكوين FVG (M15) 🧪 تجريبية",
         head + " | FVG | BTCUSD | M15",
-        "🧪 تجريبية: الاختبار الواقعي لم يُظهر أفضلية واضحة. البوت يسجّل نتيجتها لنحكم بعد 50 صفقة. يُفضّل الديمو أو 0.01 فقط.",
+        "🧪 تجريبية: الاختبار الواقعي لم يُظهر أفضلية واضحة. البوت يسجّل نتيجتها لنحكم بعد 50 صفقة. ادخلوا بأقل لوت.",
         "",
         "📍 الدخول: " + fmt(s["entry"]),
         "🛑 الوقف: " + fmt(s["sl"]) + "  (المسافة " + fmt(s["risk"]) + "$)",
@@ -611,7 +584,7 @@ def build_donch_entry(pos, exit_lvl, cfg, source):
         "",
         "📍 السعر الآن تقريباً: " + fmt(pos["entry"]),
         "🛑 الوقف: " + fmt(pos["sl"]) + "  (المسافة " + fmt(pos["risk"]) + "$ = 2×ATR)",
-        "🎯 لا يوجد هدف ثابت. سأتابع الصفقة وأرسل لك رسالة الخروج عندما تُغلق شمعة ساعة "
+        "🎯 لا يوجد هدف ثابت. البوت يتابع الصفقة ويرسل رسالة الخروج عندما تُغلق شمعة ساعة "
         + ("تحت أدنى قاع" if buy else "فوق أعلى قمة") + " لآخر 10 ساعات (الآن: " + fmt(exit_lvl) + ").",
         "   هذا المستوى يتحرك مع السعر، فاترك الربح يكبر ولا تغلق مبكراً.",
         "",
@@ -974,8 +947,8 @@ def run_loop(cfg, st, minutes):
 def main():
     cfg = load_config()
     if "--test" in sys.argv:
-        ok = send_telegram(cfg, "✅ بوت الإشارات يعمل: بيتكوين (FVG + Donchian) + ذهب (سكالبينج M5){}. الرصيد في الإعدادات: {}$".format(
-            "" if cfg["TWELVEDATA_API_KEY"] else " ⚠️ مفتاح Twelve Data غير موجود بعد", fmt(cfg["BALANCE"])))
+        ok = send_telegram(cfg, "✅ بوت الإشارات يعمل: بيتكوين + ذهب + إيثيريوم{}".format(
+            "" if cfg["TWELVEDATA_API_KEY"] else " ⚠️ مفتاح Twelve Data غير موجود بعد"))
         print("sent" if ok else "not sent")
         return
     st = load_state(cfg)
