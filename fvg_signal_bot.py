@@ -67,8 +67,7 @@ def load_config():
         "DONCH_ATR_MULT": float(get("DONCH_ATR_MULT", 2.0)),
         "ENABLE_GOLD": str(get("ENABLE_GOLD", "true")).lower() == "true",
         "ENABLE_GOLD_BRK": str(get("ENABLE_GOLD_BRK", "true")).lower() == "true",
-        "ENABLE_GOLD_OB": str(get("ENABLE_GOLD_OB", "true")).lower() == "true",
-        "GOLD_OB_WAIT_BARS": int(get("GOLD_OB_WAIT_BARS", 24)),  # 24 x 5 دقائق = ساعتان
+        "ENABLE_GOLD_SMC": str(get("ENABLE_GOLD_SMC", "true")).lower() == "true",
         "TWELVEDATA_API_KEY": str(get("TWELVEDATA_API_KEY", "")).strip(),
         "GOLD_SL": float(get("GOLD_SL", 5.0)),           # وقف ثابت بالدولار
         "GOLD_TP": float(get("GOLD_TP", 10.0)),          # هدف ثابت بالدولار
@@ -396,11 +395,11 @@ def check_gold(cfg, st):
             check_gold_brk(cfg, st, c, ev)
         except Exception as e:  # noqa: BLE001
             print("Gold breakout error:", e)
-    if cfg["ENABLE_GOLD_OB"]:
+    if cfg["ENABLE_GOLD_SMC"]:
         try:
-            check_gold_ob(cfg, st, c)
+            check_gold_smc(cfg, st, c)
         except Exception as e:  # noqa: BLE001
-            print("Gold OB error:", e)
+            print("Gold SMC error:", e)
     if first:
         st["last_gold_bar"] = max(st.get("last_gold_bar", 0), c[-1]["t"])
     print("Gold checked | last 5m bar {} | close {:.2f} | EMA {:.2f} | 1h trend {}".format(
@@ -479,91 +478,169 @@ def check_gold_brk(cfg, st, c, ev):
     track_update(cfg, st, "gold_brk", c)
 
 
-def ob_setups(c, ev, a, k=3, look=10, rr=2.0, buf=0.1):
-    """SMC Order Block on closed bars c (oldest -> newest).
-    Swing high/low = pivot with k bars on each side (known k bars later).
-    Bullish: a bar closes above the last swing high (break of structure) and above EMA200.
-    The OB is the last bearish candle at or before the lowest bar of the leg that broke the high.
-    Buy Limit at the top of the OB, stop below the OB low (+0.1 ATR), target rr x risk. Mirror for sells.
-    Returns one setup per break (each swing is used once)."""
-    out = []
+def swing_bias(h, k=3):
+    """Higher-timeframe bias from market structure: +1 after a close above the last swing high,
+    -1 after a close below the last swing low. Returns {bar_t: bias after that bar closed}."""
+    hi = lo = None
+    bias, out = 0, {}
+    for i in range(len(h)):
+        j = i - k
+        if j - k >= 0:
+            if all(h[j]["h"] >= h[m]["h"] for m in range(j - k, i + 1) if m != j):
+                hi = h[j]["h"]
+            if all(h[j]["l"] <= h[m]["l"] for m in range(j - k, i + 1) if m != j):
+                lo = h[j]["l"]
+        if hi is not None and h[i]["c"] > hi:
+            bias, hi = 1, None
+        elif lo is not None and h[i]["c"] < lo:
+            bias, lo = -1, None
+        out[h[i]["t"]] = bias
+    return out
+
+
+def smc_signals(c, htf, htf_gran, cfg, k=3, look=10, buf=0.1, wait=48, confirm_bars=6, min_rr=1.5,
+                sessions=((7, 16),)):
+    """Full SMC Order Block on closed bars c (oldest -> newest), all conditions:
+    1. Higher-timeframe bias (structure of htf bars, last closed htf bar): trade only with it.
+    2. Break of structure (BOS) on c: a bar CLOSES beyond the last swing high/low (pivot, k bars each side).
+    3. Order Block: the last opposite candle before the leg that broke structure.
+    4. Displacement: the leg leaves a Fair Value Gap (FVG) after the OB.
+    5. Liquidity sweep: the leg's extreme took out an earlier swing low (buys) / high (sells).
+    6. Discount / premium: the OB lies in the lower half (buys) / upper half (sells) of the leg's range.
+    7. Unmitigated: price had not come back to the OB after the displacement.
+    8. Confirmation: after price taps the OB, a candle closes in our direction beyond the previous candle
+       (micro change of character) within confirm_bars; entry at that close. Never if the stop was touched.
+    9. Target = liquidity: the high (low) of the leg; skipped if reward/risk < min_rr.
+    10. Session: entries only in London / New York hours (UTC).
+    Returns market-entry signals."""
+    ab = atr_wilder(c)
+    bias = swing_bias(htf, k)
+    bkeys = sorted(bias)
+    piv_hi, piv_lo = [], []
     hi = lo = None
     hi_i = lo_i = None
     used_hi = used_lo = True
+    zones, out = [], []
     for i in range(2 * k + 1, len(c)):
+        x = c[i]
         j = i - k
         if all(c[j]["h"] >= c[m]["h"] for m in range(j - k, i + 1) if m != j):
             hi, hi_i, used_hi = c[j]["h"], j, False
+            piv_hi.append((j, c[j]["h"]))
         if all(c[j]["l"] <= c[m]["l"] for m in range(j - k, i + 1) if m != j):
             lo, lo_i, used_lo = c[j]["l"], j, False
-        x = c[i]
-        for side in (1, -1):
-            lvl, used, pi = (hi, used_hi, hi_i) if side == 1 else (lo, used_lo, lo_i)
-            if lvl is None or used or (x["c"] - lvl) * side <= 0:
+            piv_lo.append((j, c[j]["l"]))
+        # --- manage zones waiting for a tap / confirmation
+        keep = []
+        for z in zones:
+            sd = z["side"]
+            if (x["l"] <= z["sl"]) if sd == 1 else (x["h"] >= z["sl"]):
+                continue                                    # OB failed
+            if not z["tap"]:
+                if i > z["expire"]:
+                    continue
+                if (x["l"] <= z["entry_edge"]) if sd == 1 else (x["h"] >= z["entry_edge"]):
+                    z["tap"] = i
+            if z["tap"]:
+                prev = c[i - 1]
+                ok = (x["c"] > x["o"] and x["c"] > prev["h"]) if sd == 1 else (x["c"] < x["o"] and x["c"] < prev["l"])
+                hr = time.gmtime(x["t"] + (x["t"] - prev["t"])).tm_hour
+                if ok and any(a0 <= hr < a1 for a0, a1 in sessions):
+                    e = x["c"]
+                    risk = (e - z["sl"]) * sd
+                    if risk > 0 and (z["tp"] - e) * sd >= min_rr * risk:
+                        out.append(dict(z, i=i, entry=e, risk=risk, rr=(z["tp"] - e) * sd / risk, bar_t=x["t"]))
+                    continue
+                if i - z["tap"] >= confirm_bars:
+                    continue
+            keep.append(z)
+        zones = keep
+        # --- new break of structure
+        hb = bisect.bisect_right(bkeys, x["t"] - htf_gran) - 1   # last htf bar fully closed before this bar ends
+        hbias = bias[bkeys[hb]] if hb >= 0 else 0
+        for sd in (1, -1):
+            lvl, used, pi = (hi, used_hi, hi_i) if sd == 1 else (lo, used_lo, lo_i)
+            if lvl is None or used or (x["c"] - lvl) * sd <= 0:
                 continue
-            if side == 1:
+            if sd == 1:
                 used_hi = True
             else:
                 used_lo = True
-            if (x["c"] - ev[i]) * side <= 0:
+            if hbias != sd:
                 continue
             seg = range(pi, i + 1)
-            ext = min(seg, key=lambda m: c[m]["l"]) if side == 1 else max(seg, key=lambda m: c[m]["h"])
+            ext = min(seg, key=lambda m: c[m]["l"]) if sd == 1 else max(seg, key=lambda m: c[m]["h"])
             ob = None
             for m in range(ext, max(ext - look, 0), -1):
-                if (c[m]["c"] < c[m]["o"]) if side == 1 else (c[m]["c"] > c[m]["o"]):
+                if (c[m]["c"] < c[m]["o"]) if sd == 1 else (c[m]["c"] > c[m]["o"]):
                     ob = m
                     break
             if ob is None:
                 continue
             zh, zl = c[ob]["h"], c[ob]["l"]
-            entry = zh if side == 1 else zl
-            sl = zl - buf * a[i] if side == 1 else zh + buf * a[i]
-            risk = abs(entry - sl)
-            if risk <= 0.1 * a[i] or risk > 8 * a[i] or (x["c"] - entry) * side <= 0:
+            edge = zh if sd == 1 else zl
+            # 4. displacement: an FVG in the leg after the OB
+            fvg = next((m for m in range(ob + 2, i + 1)
+                        if ((c[m]["l"] > c[m - 2]["h"]) if sd == 1 else (c[m]["h"] < c[m - 2]["l"]))), None)
+            if fvg is None:
                 continue
-            out.append({"i": i, "side": side, "entry": entry, "sl": sl, "tp": entry + side * rr * risk,
-                        "bar_t": x["t"], "ob_t": c[ob]["t"], "zone": (zl, zh), "level": lvl, "risk": risk})
+            # 5. liquidity sweep: the extreme went beyond the last swing before it
+            prior = [p for p in (piv_lo if sd == 1 else piv_hi) if p[0] < ext]
+            if not prior:
+                continue
+            xp = c[ext]["l"] if sd == 1 else c[ext]["h"]
+            if (xp - prior[-1][1]) * sd >= 0:
+                continue
+            # 6. discount (buys) / premium (sells)
+            leg_hi = max(c[m]["h"] for m in range(ob, i + 1)); leg_lo = min(c[m]["l"] for m in range(ob, i + 1))
+            eq = (leg_hi + leg_lo) / 2
+            if (edge - eq) * sd > 0:
+                continue
+            # 7. unmitigated since the displacement
+            if any(((c[m]["l"] <= edge) if sd == 1 else (c[m]["h"] >= edge)) for m in range(fvg + 1, i + 1)):
+                continue
+            sl = zl - buf * ab[i] if sd == 1 else zh + buf * ab[i]
+            tp = leg_hi if sd == 1 else leg_lo
+            zones.append({"side": sd, "entry_edge": edge, "sl": sl, "tp": tp, "zone": (zl, zh), "level": lvl,
+                          "ob_t": c[ob]["t"], "brk_i": i, "brk_t": x["t"], "expire": i + wait, "tap": None,
+                          "swept": prior[-1][1]})
     return out
 
 
-def check_gold_ob(cfg, st, c):
-    """Gold M5 Order Block (SMC). Experimental, tracked. One trade at a time."""
-    wait = cfg["GOLD_OB_WAIT_BARS"]
+def check_gold_smc(cfg, st, c):
+    """Gold M5 Order Block with all SMC conditions (H1 structure bias). Experimental, tracked. One trade at a time."""
     c = [x for x in c if time.gmtime(x["t"]).tm_wday < 5]       # drop flat weekend bars (as gold breakout)
+    h = hourly_from(c)
+    if h and h[-1]["t"] + H1 > c[-1]["t"] + M5:
+        h = h[:-1]                                                # the current hour is not closed yet
     ev = ema([x["c"] for x in c], cfg["EMA_PERIOD"])
-    a = atr_wilder(c)
-    last_done = st.get("last_ob_bar", 0)
+    last_done = st.get("last_smc_bar", 0)
     first = last_done == 0
-    busy = any(it["strat"] == "gold_ob" for it in st.get("tracked", []))
-    for s in ob_setups(c, ev, a):
+    busy = any(it["strat"] == "gold_smc" for it in st.get("tracked", []))
+    for s in smc_signals(c, h, H1, cfg):
         if s["bar_t"] <= last_done or s["i"] < len(c) - 3:
             continue
-        st["last_ob_bar"] = s["bar_t"]
+        st["last_smc_bar"] = s["bar_t"]
         if first or busy:
-            continue
-        later = c[s["i"] + 1:]
-        if any((x["l"] <= s["entry"]) if s["side"] == 1 else (x["h"] >= s["entry"]) for x in later):
-            print("gold OB already filled before the bot saw it, skipped", local(s["bar_t"]))
             continue
         buy = s["side"] == 1
         d = s["risk"]
-        expires = local(s["bar_t"] + M5) + timedelta(minutes=5 * wait)
-        lines = ["📌 الاستراتيجية: ذهب Order Block M5 (مدرسة SMC) 🧪 تجريبية",
-                 ("🟡🟢 ذهب: شراء معلّق (Buy Limit)" if buy else "🟡🔴 ذهب: بيع معلّق (Sell Limit)") + " | XAUUSD | M5",
+        lines = ["📌 الاستراتيجية: ذهب SMC Order Block (M5 + اتجاه H1) 🧪 تجريبية",
+                 ("🟡🟢 ذهب: شراء الآن بسعر السوق" if buy else "🟡🔴 ذهب: بيع الآن بسعر السوق") + " | XAUUSD | M5",
                  "",
                  "🧱 منطقة الـOB: {:.2f} – {:.2f}".format(s["zone"][0], s["zone"][1]),
-                 "📍 الدخول: {:.2f}  ({} الـOB)".format(s["entry"], "أعلى" if buy else "أسفل"),
-                 "🛑 الوقف: {:.2f}  (المسافة {:.2f}$)".format(s["sl"], d),
-                 "🎯 الهدف: {:.2f}  ({:.2f}$ = 1:2)".format(s["tp"], 2 * d),
-                 "⏳ صالحة حتى: " + expires.strftime("%H:%M") + " بتوقيت الجزائر، ثم ألغِ الأمر"]
+                 "📍 السعر الآن تقريباً: {:.2f}".format(s["entry"]),
+                 "🛑 الوقف: {:.2f}  (خلف الـOB، المسافة {:.2f}$)".format(s["sl"], d),
+                 "🎯 الهدف: {:.2f}  (السيولة عند {} الموجة، {:.2f}$ = 1:{:.1f})".format(
+                     s["tp"], "قمة" if buy else "قاع", abs(s["tp"] - s["entry"]), s["rr"])]
         lines += edu_lines([
-            "كسر البنية (BOS): شمعة أغلقت " + ("فوق آخر قمة" if buy else "تحت آخر قاع") + " عند {:.2f}.".format(s["level"]),
-            "الـOrder Block هو آخر شمعة " + ("هابطة قبل الاندفاع الصاعد" if buy else "صاعدة قبل الاندفاع الهابط") + " الذي كسر البنية: هناك دخلت أوامر كبيرة.",
-            "ننتظر رجوع السعر إلى الـOB لندخل بسعر أفضل، مع الاتجاه: السعر " + ("فوق" if buy else "تحت") + " EMA200.",
-            "الوقف خلف الـOB: إن اخترقه السعر فالمنطقة فشلت."])
+            "اتجاه الساعة (H1) " + ("صاعد" if buy else "هابط") + " حسب بنية السوق، ونحن نتداول معه فقط.",
+            "سحب السيولة: السعر كسر " + ("القاع السابق" if buy else "القمة السابقة") + " عند {:.2f} وضرب الوقوفات.".format(s["swept"]),
+            "ثم اندفاع قوي ترك فجوة (FVG) وكسر البنية (BOS) " + ("فوق" if buy else "تحت") + " {:.2f}.".format(s["level"]),
+            "الـOrder Block = آخر شمعة " + ("هابطة" if buy else "صاعدة") + " قبل الاندفاع، وهو في منطقة " + ("الخصم (النصف السفلي)" if buy else "العلاوة (النصف العلوي)") + " ولم يُلمس من قبل.",
+            "السعر رجع إلى الـOB وظهر التأكيد: شمعة " + ("صاعدة أغلقت فوق" if buy else "هابطة أغلقت تحت") + " الشمعة السابقة."])
         lines += [""] + mk_lot_lines(d, 100.0, cfg)
-        lines += ["", "🧪 الاختبار على 5 سنوات (فريم ساعة) كان خاسراً، وعلى 5 دقائق متعادلاً تقريباً. البوت يسجّل نتيجتها لنحكم بعد 50 صفقة.",
+        lines += ["", "🧪 تجريبية: البوت يسجّل نتيجتها لنحكم بعد 50 صفقة.",
                   "السعر من Twelve Data وقد يختلف قليلاً عن Exness."] + FOOTER
         msg = "\n".join(lines)
         nb = news_block(st)
@@ -571,11 +648,13 @@ def check_gold_ob(cfg, st, c):
             msg += "\n\n" + NEWS_LINE.format(nb)
         print(msg)
         send_telegram(cfg, msg)
-        add_track(st, "gold_ob", s, M5, wait, 2.0, d * 100 * 0.01, fvg_context(c, s["i"], s["side"], ev))
+        add_track(st, "gold_smc", s, M5, 1, s["rr"], d * 100 * 0.01, fvg_context(c, s["i"], s["side"], ev))
+        it = st["tracked"][-1]
+        it["filled"] = True; it["fill_t"] = s["bar_t"]; it["expire_t"] = s["bar_t"] + 10 ** 9
         busy = True
     if first and c:
-        st["last_ob_bar"] = max(st.get("last_ob_bar", 0), c[-1]["t"])
-    track_update(cfg, st, "gold_ob", c)
+        st["last_smc_bar"] = max(st.get("last_smc_bar", 0), c[-1]["t"])
+    track_update(cfg, st, "gold_smc", c)
 
 
 def mk_lot_lines(risk, contract, cfg):
@@ -877,9 +956,9 @@ def save_state(cfg, st):
 
 # ------------------------------------------------------------- تسجيل النتائج والتقرير الأسبوعي
 RESULTS_FILE = os.path.join(HERE, "results.csv")
-NAMES = {"gold_ob": "ذهب Order Block M5", "gold_brk": "ذهب اختراق M5", "gold": "ذهب FVG M5", "btc_fvg": "بيتكوين FVG", "btc_donch": "بيتكوين Donchian",
+NAMES = {"gold_smc": "ذهب SMC Order Block", "gold_brk": "ذهب اختراق M5", "gold": "ذهب FVG M5", "btc_fvg": "بيتكوين FVG", "btc_donch": "بيتكوين Donchian",
          "gold_d1h": "ذهب Donchian", "eth_d1h": "إيثيريوم Donchian"}
-EXPECTED_WIN = {"gold_ob": 37, "gold_brk": 34, "gold": 35, "btc_fvg": 35, "btc_donch": 31, "gold_d1h": 34, "eth_d1h": 30}
+EXPECTED_WIN = {"gold_smc": 40, "gold_brk": 34, "gold": 35, "btc_fvg": 35, "btc_donch": 31, "gold_d1h": 34, "eth_d1h": 30}
 
 
 CTX_KEYS = ["hour", "weekday", "session", "sweep", "disp_atr", "gap_atr", "ema_dist_atr",
