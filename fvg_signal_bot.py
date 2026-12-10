@@ -60,7 +60,8 @@ def load_config():
         "MIN_GAP_PCT": float(get("MIN_GAP_PCT", 0.05)),  # FVG: أصغر فجوة % من السعر
         "WAIT_HOURS": float(get("WAIT_HOURS", 4)),       # FVG: صلاحية الإشارة
         "SKIP_WEEKENDS": str(get("SKIP_WEEKENDS", "true")).lower() == "true",  # FVG فقط
-        "ENABLE_FVG": str(get("ENABLE_FVG", "true")).lower() == "true",
+        # BTC M15 FVG alerts stopped on 2026-12-11 at Ismail's request (all FVG results were losses); open trades tracked silently
+        "ENABLE_FVG": str(get("ENABLE_FVG", "false")).lower() == "true",
         "ENABLE_DONCHIAN": str(get("ENABLE_DONCHIAN", "true")).lower() == "true",
         "DONCH_N": int(get("DONCH_N", 20)),
         "DONCH_EXIT_N": int(get("DONCH_EXIT_N", 10)),
@@ -71,7 +72,8 @@ def load_config():
         "ENABLE_GOLD_FVG": str(get("ENABLE_GOLD_FVG", "false")).lower() == "true",
         "ENABLE_GOLD_SMC": str(get("ENABLE_GOLD_SMC", "true")).lower() == "true",
         "GOLD_SMC_SL": float(get("GOLD_SMC_SL", 5.0)),   # SMC: وقف ثابت بالدولار
-        "GOLD_SMC_TPS": [float(x) for x in str(get("GOLD_SMC_TPS", "5,10,15")).split(",") if x.strip()],  # أهداف بالدولار
+        "GOLD_SMC_TPS": [float(x) for x in str(get("GOLD_SMC_TPS", "5,10,15")).split(",") if x.strip()],  # أهداف بالدولار (لا تُستعمل إذا GOLD_SMC_TP > 0)
+        "GOLD_SMC_TP": float(get("GOLD_SMC_TP", 10.0)),   # SMC سكالبينغ: هدف ثابت 10$ (طلب إسماعيل 2026-12-11)، 0 = الأهداف حسب السيولة
         "TWELVEDATA_API_KEY": str(get("TWELVEDATA_API_KEY", "")).strip(),
         "GOLD_SL": float(get("GOLD_SL", 5.0)),           # وقف ثابت بالدولار
         "GOLD_TP": float(get("GOLD_TP", 10.0)),          # هدف ثابت بالدولار
@@ -626,9 +628,10 @@ def check_gold_smc(cfg, st, c):
     first = last_done == 0
     busy = any(it["strat"] == "gold_smc" for it in st.get("tracked", []))
     # relaxed at the user's request: sweep of any of the last 3 swings, 12 bars to confirm, OB valid 8 hours,
-    # OB invalid 0.3 ATR behind it; fixed 5$ stop; target 5, 10 or 15$, the largest that fits before the liquidity
+    # OB invalid 0.3 ATR behind it; scalping: fixed 5$ stop and fixed 10$ target (GOLD_SMC_TP=0 -> 5/10/15$ by liquidity)
+    fixed_tp = cfg["GOLD_SMC_TP"] if cfg["GOLD_SMC_TP"] > 0 else None
     for s in smc_signals(c, h, H1, cfg, sweep_n=3, confirm_bars=12, wait=96, buf=0.3, min_rr=0.0,
-                         sl_usd=cfg["GOLD_SMC_SL"], tp_tiers=cfg["GOLD_SMC_TPS"]):
+                         sl_usd=cfg["GOLD_SMC_SL"], tp_usd=fixed_tp, tp_tiers=None if fixed_tp else cfg["GOLD_SMC_TPS"]):
         if s["bar_t"] <= last_done or s["i"] < len(c) - 3:
             continue
         st["last_smc_bar"] = s["bar_t"]
@@ -642,8 +645,8 @@ def check_gold_smc(cfg, st, c):
                  "🧱 منطقة الـOB: {:.2f} – {:.2f}".format(s["zone"][0], s["zone"][1]),
                  "📍 السعر الآن تقريباً: {:.2f}".format(s["entry"]),
                  "🛑 الوقف: {:.2f}  ({:.0f}$)".format(s["sl"], d),
-                 "🎯 الهدف: {:.2f}  ({:.0f}$ = 1:{:.0f}، حسب المسافة إلى السيولة)".format(
-                     s["tp"], abs(s["tp"] - s["entry"]), s["rr"])]
+                 "🎯 الهدف: {:.2f}  ({:.0f}$ = 1:{:.0f}، {})".format(
+                     s["tp"], abs(s["tp"] - s["entry"]), s["rr"], "هدف ثابت سكالبينغ" if fixed_tp else "حسب المسافة إلى السيولة")]
         lines += edu_lines([
             "اتجاه الساعة (H1) " + ("صاعد" if buy else "هابط") + " حسب بنية السوق، ونحن نتداول معه فقط.",
             "سحب السيولة: السعر كسر " + ("القاع السابق" if buy else "القمة السابقة") + " عند {:.2f} وضرب الوقوفات.".format(s["swept"]),
@@ -1140,6 +1143,7 @@ def maybe_weekly_report(cfg, st):
 
 # ------------------------------------------------------------- الفحص
 def check_fvg(cfg, st):
+    alerts = cfg["ENABLE_FVG"]                         # off: no new BTC FVG alerts, open ones still tracked silently
     source, candles = get_candles(M15)
     c = closed_only(candles, M15)
     ev = ema([x["c"] for x in c], cfg["EMA_PERIOD"])
@@ -1148,6 +1152,9 @@ def check_fvg(cfg, st):
     for i in (len(c) - 2, len(c) - 1):
         s = find_signal(c, i, ev, cfg)
         if not s or s["bar_t"] <= st.get("last_signal_bar", 0):
+            continue
+        if not alerts:
+            st["last_signal_bar"] = s["bar_t"]
             continue
         if time.time() - (s["bar_t"] + M15) > cfg["WAIT_HOURS"] * 3600:
             continue
@@ -1165,7 +1172,7 @@ def check_fvg(cfg, st):
         st["last_signal_bar"] = s["bar_t"]
         add_track(st, "btc_fvg", s, M15, int(cfg["WAIT_HOURS"] * 3600 // M15), cfg["RR"], s["risk"] * 0.01,
                   fvg_context(c, i, s["side"], ev))
-    track_update(cfg, st, "btc_fvg", c)
+    track_update(cfg, st, "btc_fvg", c, quiet=not alerts)
     last = c[-1]
     print("FVG checked {} | last closed bar {} | close {} | EMA {}".format(
         source, local(last["t"]).strftime("%Y-%m-%d %H:%M"), fmt(last["c"]), fmt(ev[-1])))
@@ -1240,7 +1247,7 @@ def check_donchian(cfg, st):
 
 
 def check_once(cfg, st):
-    if cfg["ENABLE_FVG"]:
+    if cfg["ENABLE_FVG"] or any(it.get("strat") == "btc_fvg" for it in st.get("tracked", [])):
         try:
             check_fvg(cfg, st)
         except Exception as e:  # noqa: BLE001
