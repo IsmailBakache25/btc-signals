@@ -29,6 +29,8 @@ jobs:
     timeout-minutes: 358
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: main        # always the latest code and state, even for a run queued long ago (scheduled runs keep an old commit)
 
       - uses: actions/setup-python@v5
         with:
@@ -59,15 +61,7 @@ jobs:
 
       - name: Save state
         if: always()
-        run: |
-          if [ -n "$(git status --porcelain state.json results.csv)" ]; then
-            git config user.name "signal-bot"
-            git config user.email "signal-bot@users.noreply.github.com"
-            git add state.json $(ls results.csv 2>/dev/null)
-            git commit -m "update state"
-            git pull --rebase origin main
-            git push
-          fi
+        run: python fvg_signal_bot.py --push-state   # merges safely with the repo, never loses open trades
 
       - name: Start the next run
         if: ${{ always() && inputs.test != true }}

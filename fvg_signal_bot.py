@@ -1079,6 +1079,7 @@ def track_update(cfg, st, strat, c):
             keep.append(it)
             continue
         result, r, t = done
+        st["closed_keys"] = (st.get("closed_keys", []) + [trade_key(it)])[-500:]
         kind = "شراء" if sd == 1 else "بيع"
         ctx = dict(it.get("ctx", {}))
         if it.get("fill_t"):
@@ -1265,25 +1266,99 @@ def check_once(cfg, st):
         print("report error:", e)
 
 
-def push_state(cfg):
-    """On GitHub Actions: commit and push state.json so the next run continues from it."""
+def trade_key(it):
+    return "{}|{}|{}".format(it.get("strat"), it.get("bar_t"), it.get("side"))
+
+
+def merge_state(mine, theirs):
+    """Merge the state on GitHub (theirs) into this run's state (mine), in place. This run's state wins,
+    but no open trade is lost: tracked trades known only on GitHub are kept, unless this run already closed them."""
+    closed = list(mine.get("closed_keys", []))
+    for k in theirs.get("closed_keys", []):
+        if k not in closed:
+            closed.append(k)
+    closed_set = set(closed)
+    tracked = [it for it in mine.get("tracked", []) if trade_key(it) not in set(theirs.get("closed_keys", []))]
+    have = {trade_key(it) for it in tracked}
+    for it in theirs.get("tracked", []):
+        k = trade_key(it)
+        if k not in have and k not in closed_set:
+            tracked.append(it)
+            have.add(k)
+    mine["tracked"] = tracked
+    mine["closed_keys"] = closed[-500:]
+    # "last processed bar" markers: never go back in time
+    for k in ("last_signal_bar", "last_gold_bar", "last_brk_bar", "last_smc_bar"):
+        if theirs.get(k, 0) > mine.get(k, 0):
+            mine[k] = theirs[k]
+    # Donchian positions: keep the side that processed the most recent bar
+    if theirs.get("donch_last_t", 0) > mine.get("donch_last_t", 0):
+        mine["donch_last_t"], mine["donch_pos"] = theirs["donch_last_t"], theirs.get("donch_pos")
+    for key, ms in theirs.get("mk", {}).items():
+        mm = mine.setdefault("mk", {}).setdefault(key, {})
+        if ms.get("donch_last_t", 0) > mm.get("donch_last_t", 0):
+            mine["mk"][key] = ms
+    return mine
+
+
+def merge_results(mine_lines, theirs_lines):
+    """results.csv: GitHub's rows win (manual corrections), this run's new trades are added."""
+    def key(line):
+        p = line.split(",")
+        return tuple(p[1:5]) if len(p) > 5 else (line,)
+    seen = {key(x) for x in theirs_lines}
+    out = list(theirs_lines)
+    for x in mine_lines:
+        if key(x) not in seen:
+            out.append(x)
+            seen.add(key(x))
+    return out
+
+
+def _git(*args, check=True):
+    return subprocess.run(["git"] + list(args), cwd=HERE, check=check, capture_output=True, text=True, timeout=60)
+
+
+def push_state(cfg, st=None):
+    """On GitHub Actions: save state.json and results.csv to the repo so the next run continues from them.
+    No rebase: fetch the latest main, merge the files ourselves (this run wins, open trades are never dropped), push.
+    Retries if someone pushed in between."""
     if os.environ.get("GITHUB_ACTIONS") != "true":
         return
+    spath = os.path.relpath(cfg["STATE_FILE"], HERE)
+    rpath = os.path.relpath(RESULTS_FILE, HERE)
     try:
-        path = os.path.relpath(cfg["STATE_FILE"], HERE)
-        paths = [path] + (["results.csv"] if os.path.exists(RESULTS_FILE) else [])
-        if not subprocess.run(["git", "status", "--porcelain"] + paths, cwd=HERE,
-                              capture_output=True, text=True).stdout.strip():
-            return
-        for cmd in (["git", "config", "user.name", "signal-bot"],
-                    ["git", "config", "user.email", "signal-bot@users.noreply.github.com"],
-                    ["git", "add"] + paths,
-                    ["git", "commit", "-q", "-m", "update state"],
-                    ["git", "pull", "-q", "--rebase", "origin", "main"],
-                    ["git", "push", "-q", "origin", "HEAD:main"]):
-            subprocess.run(cmd, cwd=HERE, check=True, capture_output=True, text=True, timeout=60)
+        if st is None:
+            st = load_state(cfg)
+        mine_res = open(RESULTS_FILE, encoding="utf-8").read().splitlines() if os.path.exists(RESULTS_FILE) else []
+        _git("config", "user.name", "signal-bot")
+        _git("config", "user.email", "signal-bot@users.noreply.github.com")
+        _git("rebase", "--abort", check=False)          # leftovers of an old failed rebase
+        for attempt in range(4):
+            _git("fetch", "-q", "origin", "main")
+            try:
+                theirs = json.loads(_git("show", "origin/main:" + spath).stdout)
+            except Exception:  # noqa: BLE001
+                theirs = {}
+            r = _git("show", "origin/main:" + rpath, check=False)
+            theirs_res = r.stdout.splitlines() if r.returncode == 0 else []
+            merge_state(st, theirs)
+            res = merge_results(mine_res, theirs_res)
+            _git("reset", "-q", "--hard", "origin/main")   # latest repo; our merged files go on top
+            save_state(cfg, st)
+            if res:
+                with open(RESULTS_FILE, "w", encoding="utf-8") as f:
+                    f.write("\n".join(res) + "\n")
+            _git("add", spath, *([rpath] if res else []))
+            if not _git("status", "--porcelain", spath, rpath).stdout.strip():
+                return
+            _git("commit", "-q", "-m", "update state")
+            if _git("push", "-q", "origin", "HEAD:main", check=False).returncode == 0:
+                return
+            time.sleep(5 + 5 * attempt)
+        print("state push failed: 4 attempts")
     except Exception as e:  # noqa: BLE001
-        print("state push failed:", e)
+        print("state push failed:", e, getattr(e, "stderr", ""))
 
 
 def run_loop(cfg, st, minutes):
@@ -1294,7 +1369,7 @@ def run_loop(cfg, st, minutes):
         check_once(cfg, st)
         save_state(cfg, st)
         if json.dumps(st, sort_keys=True, default=str) != before:
-            push_state(cfg)
+            push_state(cfg, st)
         now = time.time()
         nxt = (int(now // M5) + 1) * M5 + 30
         if nxt > deadline:
@@ -1309,6 +1384,9 @@ def main():
         ok = send_telegram(cfg, "✅ بوت الإشارات يعمل: بيتكوين + ذهب + إيثيريوم{}".format(
             "" if cfg["TWELVEDATA_API_KEY"] else " ⚠️ مفتاح Twelve Data غير موجود بعد"))
         print("sent" if ok else "not sent")
+        return
+    if "--push-state" in sys.argv:          # used by the workflow's last step
+        push_state(cfg)
         return
     st = load_state(cfg)
     if "--once" in sys.argv:
