@@ -499,7 +499,7 @@ def swing_bias(h, k=3):
 
 
 def smc_signals(c, htf, htf_gran, cfg, k=3, look=10, buf=0.1, wait=48, confirm_bars=6, min_rr=1.5,
-                sessions=((7, 16),)):
+                sessions=((7, 16),), sweep_n=1):
     """Full SMC Order Block on closed bars c (oldest -> newest), all conditions:
     1. Higher-timeframe bias (structure of htf bars, last closed htf bar): trade only with it.
     2. Break of structure (BOS) on c: a bar CLOSES beyond the last swing high/low (pivot, k bars each side).
@@ -585,11 +585,10 @@ def smc_signals(c, htf, htf_gran, cfg, k=3, look=10, buf=0.1, wait=48, confirm_b
             if fvg is None:
                 continue
             # 5. liquidity sweep: the extreme went beyond the last swing before it
-            prior = [p for p in (piv_lo if sd == 1 else piv_hi) if p[0] < ext]
-            if not prior:
-                continue
+            prior = [p for p in (piv_lo if sd == 1 else piv_hi) if p[0] < ext][-sweep_n:]
             xp = c[ext]["l"] if sd == 1 else c[ext]["h"]
-            if (xp - prior[-1][1]) * sd >= 0:
+            swept = [p for p in prior if (xp - p[1]) * sd < 0]
+            if not swept:
                 continue
             # 6. discount (buys) / premium (sells)
             leg_hi = max(c[m]["h"] for m in range(ob, i + 1)); leg_lo = min(c[m]["l"] for m in range(ob, i + 1))
@@ -603,7 +602,7 @@ def smc_signals(c, htf, htf_gran, cfg, k=3, look=10, buf=0.1, wait=48, confirm_b
             tp = leg_hi if sd == 1 else leg_lo
             zones.append({"side": sd, "entry_edge": edge, "sl": sl, "tp": tp, "zone": (zl, zh), "level": lvl,
                           "ob_t": c[ob]["t"], "brk_i": i, "brk_t": x["t"], "expire": i + wait, "tap": None,
-                          "swept": prior[-1][1]})
+                          "swept": swept[-1][1]})
     return out
 
 
@@ -617,7 +616,9 @@ def check_gold_smc(cfg, st, c):
     last_done = st.get("last_smc_bar", 0)
     first = last_done == 0
     busy = any(it["strat"] == "gold_smc" for it in st.get("tracked", []))
-    for s in smc_signals(c, h, H1, cfg):
+    # relaxed at the user's request: sweep of any of the last 3 swings, 12 bars to confirm, OB valid 8 hours,
+    # stop 0.3 ATR behind the OB, liquidity target at least 1:1
+    for s in smc_signals(c, h, H1, cfg, sweep_n=3, confirm_bars=12, wait=96, buf=0.3, min_rr=1.0):
         if s["bar_t"] <= last_done or s["i"] < len(c) - 3:
             continue
         st["last_smc_bar"] = s["bar_t"]
