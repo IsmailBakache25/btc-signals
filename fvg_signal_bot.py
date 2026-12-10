@@ -68,7 +68,8 @@ def load_config():
         "ENABLE_GOLD": str(get("ENABLE_GOLD", "true")).lower() == "true",
         "ENABLE_GOLD_BRK": str(get("ENABLE_GOLD_BRK", "true")).lower() == "true",
         "ENABLE_GOLD_SMC": str(get("ENABLE_GOLD_SMC", "true")).lower() == "true",
-        "GOLD_SMC_TP": float(get("GOLD_SMC_TP", 5.0)),   # SMC: هدف ثابت بالدولار
+        "GOLD_SMC_SL": float(get("GOLD_SMC_SL", 5.0)),   # SMC: وقف ثابت بالدولار
+        "GOLD_SMC_TPS": [float(x) for x in str(get("GOLD_SMC_TPS", "5,10,15")).split(",") if x.strip()],  # أهداف بالدولار
         "TWELVEDATA_API_KEY": str(get("TWELVEDATA_API_KEY", "")).strip(),
         "GOLD_SL": float(get("GOLD_SL", 5.0)),           # وقف ثابت بالدولار
         "GOLD_TP": float(get("GOLD_TP", 10.0)),          # هدف ثابت بالدولار
@@ -500,7 +501,7 @@ def swing_bias(h, k=3):
 
 
 def smc_signals(c, htf, htf_gran, cfg, k=3, look=10, buf=0.1, wait=48, confirm_bars=6, min_rr=1.5,
-                sessions=((7, 16),), sweep_n=1, tp_usd=None):
+                sessions=((7, 16),), sweep_n=1, tp_usd=None, sl_usd=None, tp_tiers=None):
     """Full SMC Order Block on closed bars c (oldest -> newest), all conditions:
     1. Higher-timeframe bias (structure of htf bars, last closed htf bar): trade only with it.
     2. Break of structure (BOS) on c: a bar CLOSES beyond the last swing high/low (pivot, k bars each side).
@@ -548,10 +549,14 @@ def smc_signals(c, htf, htf_gran, cfg, k=3, look=10, buf=0.1, wait=48, confirm_b
                 hr = time.gmtime(x["t"] + (x["t"] - prev["t"])).tm_hour
                 if ok and any(a0 <= hr < a1 for a0, a1 in sessions):
                     e = x["c"]
-                    risk = (e - z["sl"]) * sd
+                    sl = z["sl"] if sl_usd is None else e - sd * sl_usd     # fixed stop in $ if asked
+                    risk = (e - sl) * sd
                     tp = z["tp"] if tp_usd is None else e + sd * tp_usd     # fixed small target in $ if asked
+                    if tp_tiers:                                             # $ target picked by the room to the liquidity
+                        room = (z["tp"] - e) * sd
+                        tp = e + sd * max([t for t in tp_tiers if t <= room] or [min(tp_tiers)])
                     if risk > 0 and (tp - e) * sd > 0 and (tp - e) * sd >= min_rr * risk:
-                        out.append(dict(z, i=i, entry=e, tp=tp, risk=risk, rr=(tp - e) * sd / risk, bar_t=x["t"]))
+                        out.append(dict(z, i=i, entry=e, sl=sl, tp=tp, risk=risk, rr=(tp - e) * sd / risk, bar_t=x["t"]))
                     continue
                 if i - z["tap"] >= confirm_bars:
                     continue
@@ -619,9 +624,9 @@ def check_gold_smc(cfg, st, c):
     first = last_done == 0
     busy = any(it["strat"] == "gold_smc" for it in st.get("tracked", []))
     # relaxed at the user's request: sweep of any of the last 3 swings, 12 bars to confirm, OB valid 8 hours,
-    # stop 0.3 ATR behind the OB, fixed 5$ target (the user accepts a small target)
+    # OB invalid 0.3 ATR behind it; fixed 5$ stop; target 5, 10 or 15$, the largest that fits before the liquidity
     for s in smc_signals(c, h, H1, cfg, sweep_n=3, confirm_bars=12, wait=96, buf=0.3, min_rr=0.0,
-                         tp_usd=cfg["GOLD_SMC_TP"]):
+                         sl_usd=cfg["GOLD_SMC_SL"], tp_tiers=cfg["GOLD_SMC_TPS"]):
         if s["bar_t"] <= last_done or s["i"] < len(c) - 3:
             continue
         st["last_smc_bar"] = s["bar_t"]
@@ -634,8 +639,9 @@ def check_gold_smc(cfg, st, c):
                  "",
                  "🧱 منطقة الـOB: {:.2f} – {:.2f}".format(s["zone"][0], s["zone"][1]),
                  "📍 السعر الآن تقريباً: {:.2f}".format(s["entry"]),
-                 "🛑 الوقف: {:.2f}  (خلف الـOB، المسافة {:.2f}$)".format(s["sl"], d),
-                 "🎯 الهدف: {:.2f}  (هدف صغير ثابت {:.0f}$ = 1:{:.1f})".format(s["tp"], abs(s["tp"] - s["entry"]), s["rr"])]
+                 "🛑 الوقف: {:.2f}  ({:.0f}$)".format(s["sl"], d),
+                 "🎯 الهدف: {:.2f}  ({:.0f}$ = 1:{:.0f}، حسب المسافة إلى السيولة)".format(
+                     s["tp"], abs(s["tp"] - s["entry"]), s["rr"])]
         lines += edu_lines([
             "اتجاه الساعة (H1) " + ("صاعد" if buy else "هابط") + " حسب بنية السوق، ونحن نتداول معه فقط.",
             "سحب السيولة: السعر كسر " + ("القاع السابق" if buy else "القمة السابقة") + " عند {:.2f} وضرب الوقوفات.".format(s["swept"]),
