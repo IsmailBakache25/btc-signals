@@ -46,7 +46,8 @@ jobs:
           RISK_PCT: ${{ vars.RISK_PCT || '1' }}
           SKIP_WEEKENDS: ${{ vars.SKIP_WEEKENDS || 'true' }}
           # BTC FVG kept ON at the user's request (experimental: stricter re-test showed no clear edge, results are tracked)
-          # Gold M5 FVG scalping back ON (experimental, tracked) at the user request
+          # Gold M5 FVG alerts STOPPED on 2026-12-11 at the user request (set ENABLE_GOLD_FVG=true to bring them back)
+          ENABLE_GOLD_FVG: ${{ vars.ENABLE_GOLD_FVG || 'false' }}
           ENABLE_FVG: ${{ vars.ENABLE_FVG || 'true' }}
           ENABLE_GOLD: ${{ vars.ENABLE_GOLD || 'true' }}
           # Gold M5 Order Block with all SMC conditions, added at the user's request (experimental, tracked)

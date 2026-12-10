@@ -67,6 +67,8 @@ def load_config():
         "DONCH_ATR_MULT": float(get("DONCH_ATR_MULT", 2.0)),
         "ENABLE_GOLD": str(get("ENABLE_GOLD", "true")).lower() == "true",
         "ENABLE_GOLD_BRK": str(get("ENABLE_GOLD_BRK", "true")).lower() == "true",
+        # Gold M5 FVG alerts stopped on 2026-12-11 at Ismail's request (here and in the channel)
+        "ENABLE_GOLD_FVG": str(get("ENABLE_GOLD_FVG", "false")).lower() == "true",
         "ENABLE_GOLD_SMC": str(get("ENABLE_GOLD_SMC", "true")).lower() == "true",
         "GOLD_SMC_SL": float(get("GOLD_SMC_SL", 5.0)),   # SMC: وقف ثابت بالدولار
         "GOLD_SMC_TPS": [float(x) for x in str(get("GOLD_SMC_TPS", "5,10,15")).split(",") if x.strip()],  # أهداف بالدولار
@@ -376,8 +378,8 @@ def check_gold(cfg, st):
         if not s or s["bar_t"] <= last_done:
             continue
         st["last_gold_bar"] = s["bar_t"]
-        if first:
-            continue                                   # first run: do not send old setups
+        if first or not cfg["ENABLE_GOLD_FVG"]:
+            continue                                   # first run: do not send old setups / gold FVG alerts stopped
         later = c[i + 1:]
         touched = any((x["l"] <= s["entry"]) if s["side"] == 1 else (x["h"] >= s["entry"]) for x in later)
         if touched:
@@ -391,7 +393,7 @@ def check_gold(cfg, st):
         send_telegram(cfg, msg)
         add_track(st, "gold", s, M5, cfg["GOLD_WAIT_BARS"], cfg["GOLD_TP"] / cfg["GOLD_SL"], cfg["GOLD_SL"] * 100 * 0.01,
                   fvg_context(c, i, s["side"], ev))
-    track_update(cfg, st, "gold", c)
+    track_update(cfg, st, "gold", c, quiet=not cfg["ENABLE_GOLD_FVG"])   # trades still open: result logged, no alert
     if cfg["ENABLE_GOLD_BRK"]:
         try:
             check_gold_brk(cfg, st, c, ev)
@@ -1045,7 +1047,7 @@ def tally_line(strat):
         NAMES[strat], len(rows), w, 100.0 * w / len(rows), sum(x["R"] for x in rows), sum(x["usd"] for x in rows))
 
 
-def track_update(cfg, st, strat, c):
+def track_update(cfg, st, strat, c, quiet=False):
     keep = []
     for it in st.get("tracked", []):
         if it["strat"] != strat:
@@ -1104,7 +1106,8 @@ def track_update(cfg, st, strat, c):
             chan = "⌛ {}: الأمر المعلّق ({} عند {:.2f}) انتهى دون تنفيذ. ألغوه إن كان ما زال موجوداً.".format(NAMES[strat], kind, it["entry"])
         else:
             chan = short_result(NAMES[strat], sd, it["entry"], r * it["usd"])
-        send_telegram(cfg, msg, chan)
+        if not quiet:
+            send_telegram(cfg, msg, chan)
     st["tracked"] = keep
 
 
