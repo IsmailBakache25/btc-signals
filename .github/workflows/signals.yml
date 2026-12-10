@@ -47,6 +47,8 @@ jobs:
           # Gold M5 FVG scalping back ON (experimental, tracked) at the user request
           ENABLE_FVG: ${{ vars.ENABLE_FVG || 'true' }}
           ENABLE_GOLD: ${{ vars.ENABLE_GOLD || 'true' }}
+          # Gold M5 Order Block (SMC) added at the user's request (experimental, tracked)
+          ENABLE_GOLD_OB: ${{ vars.ENABLE_GOLD_OB || 'true' }}
           PYTHONUNBUFFERED: "1"
         run: |
           if [ "${{ inputs.test }}" = "true" ]; then
