@@ -68,6 +68,9 @@ def load_config():
         "DONCH_ATR_MULT": float(get("DONCH_ATR_MULT", 2.0)),
         "ENABLE_GOLD": str(get("ENABLE_GOLD", "true")).lower() == "true",
         "ENABLE_GOLD_BRK": str(get("ENABLE_GOLD_BRK", "true")).lower() == "true",
+        # Bitcoin M5: SMC Order Block and breakout, two separate experimental signals (added 2026-12-11)
+        "ENABLE_BTC_SMC": str(get("ENABLE_BTC_SMC", "true")).lower() == "true",
+        "ENABLE_BTC_BRK": str(get("ENABLE_BTC_BRK", "true")).lower() == "true",
         # Gold M5 FVG alerts stopped on 2026-12-11 at Ismail's request (here and in the channel)
         "ENABLE_GOLD_FVG": str(get("ENABLE_GOLD_FVG", "false")).lower() == "true",
         "ENABLE_GOLD_SMC": str(get("ENABLE_GOLD_SMC", "true")).lower() == "true",
@@ -86,6 +89,7 @@ def load_config():
     }
 
 
+M5 = 5 * 60
 M15 = 15 * 60
 H1 = 60 * 60
 ALGIERS = timezone(timedelta(hours=1))
@@ -118,15 +122,15 @@ def candles_coinbase(gran, n_pages=2):
 
 
 def candles_binance(gran):
-    interval = {M15: "15m", H1: "1h"}[gran]
+    interval = {M5: "5m", M15: "15m", H1: "1h"}[gran]
     rows = http_json("https://data-api.binance.vision/api/v3/klines?symbol=BTCUSDT&interval="
                      + interval + "&limit=1000")
     return [{"t": int(k[0]) // 1000, "o": float(k[1]), "h": float(k[2]), "l": float(k[3]), "c": float(k[4])}
             for k in rows]
 
 
-def get_candles(gran):
-    for name, fn in (("Coinbase", lambda: candles_coinbase(gran)), ("Binance", lambda: candles_binance(gran))):
+def get_candles(gran, n_pages=2):
+    for name, fn in (("Coinbase", lambda: candles_coinbase(gran, n_pages)), ("Binance", lambda: candles_binance(gran))):
         try:
             c = fn()
             if len(c) > 250:
@@ -673,6 +677,114 @@ def check_gold_smc(cfg, st, c):
     track_update(cfg, st, "gold_smc", c)
 
 
+def check_btc_m5(cfg, st):
+    """Bitcoin on 5 minutes: two separate experimental signals, each labelled with its own strategy.
+    1) SMC Order Block (H1 structure, London + New York, target = liquidity with at least 1:1.5)
+       backtest 2022-2026: about 2 signals a month, 44% win, +0.19R per trade, positive 2024-2026.
+    2) Breakout (close beyond the 20-bar high/low + EMA200, stop 3xATR, target 1:2, weekdays only)
+       backtest: about zero over 5 years, strong in the last 3 months (trending market)."""
+    source, candles = get_candles(M5, n_pages=7)          # ~2100 bars = 7 days
+    c = closed_only(candles, M5)
+    if len(c) < 400:
+        raise RuntimeError("not enough BTC M5 bars: %d" % len(c))
+    ev = ema([x["c"] for x in c], cfg["EMA_PERIOD"])
+    if cfg["ENABLE_BTC_SMC"] or any(it["strat"] == "btc_smc" for it in st.get("tracked", [])):
+        btc_smc(cfg, st, c, ev, cfg["ENABLE_BTC_SMC"])
+    if cfg["ENABLE_BTC_BRK"] or any(it["strat"] == "btc_brk" for it in st.get("tracked", [])):
+        btc_brk(cfg, st, c, ev, cfg["ENABLE_BTC_BRK"])
+    print("BTC M5 checked | {} | last bar {} | close {:,.0f}".format(source, local(c[-1]["t"]).strftime("%m-%d %H:%M"), c[-1]["c"]))
+
+
+def btc_smc(cfg, st, c, ev, alerts):
+    h = hourly_from(c)
+    if h and h[-1]["t"] + H1 > c[-1]["t"] + M5:
+        h = h[:-1]
+    last_done = st.get("last_bsmc_bar", 0)
+    first = last_done == 0
+    busy = any(it["strat"] == "btc_smc" for it in st.get("tracked", []))
+    for s in smc_signals(c, h, H1, cfg, sweep_n=3, confirm_bars=12, wait=96, buf=0.3, min_rr=1.5, sessions=((7, 16),)):
+        if s["bar_t"] <= last_done or s["i"] < len(c) - 3:
+            continue
+        st["last_bsmc_bar"] = s["bar_t"]
+        if first or busy or not alerts:
+            continue
+        buy = s["side"] == 1
+        d = s["risk"]
+        lines = ["📌 الاستراتيجية: بيتكوين SMC Order Block (M5 + اتجاه H1) 🧪 تجريبية",
+                 ("🟢 بيتكوين: شراء الآن بسعر السوق" if buy else "🔴 بيتكوين: بيع الآن بسعر السوق") + " | BTCUSD | M5",
+                 "",
+                 "🧱 منطقة الـOB: {:,.0f} – {:,.0f}".format(s["zone"][0], s["zone"][1]),
+                 "📍 السعر الآن تقريباً: {:,.0f}".format(s["entry"]),
+                 "🛑 الوقف: {:,.0f}  (المسافة {:,.0f}$)".format(s["sl"], d),
+                 "🎯 الهدف: {:,.0f}  (1:{:.1f}، عند السيولة)".format(s["tp"], s["rr"])]
+        lines += edu_lines([
+            "اتجاه الساعة (H1) " + ("صاعد" if buy else "هابط") + " حسب بنية السوق، ونحن نتداول معه فقط.",
+            "سحب السيولة: السعر كسر " + ("القاع السابق" if buy else "القمة السابقة") + " عند {:,.0f} وضرب الوقوفات.".format(s["swept"]),
+            "ثم اندفاع قوي ترك فجوة (FVG) وكسر البنية (BOS) " + ("فوق" if buy else "تحت") + " {:,.0f}.".format(s["level"]),
+            "الـOrder Block = آخر شمعة " + ("هابطة" if buy else "صاعدة") + " قبل الاندفاع، في منطقة " + ("الخصم" if buy else "العلاوة") + " ولم يُلمس من قبل.",
+            "السعر رجع إلى الـOB وظهر التأكيد، والهدف عند السيولة (" + ("القمة" if buy else "القاع") + " التي صنعها الاندفاع)."])
+        lines += [""] + lot_lines(d, cfg)
+        lines += ["", "🧪 تجريبية: في اختبار 2022–2026 أعطت حوالي صفقتين في الشهر، ونجحت 44% منها. البوت يسجّل النتائج."] + FOOTER
+        msg = "\n".join(lines)
+        nb = news_block(st)
+        if nb:
+            msg += "\n\n" + NEWS_LINE.format(nb)
+        print(msg)
+        send_telegram(cfg, msg)
+        add_track(st, "btc_smc", s, M5, 1, s["rr"], d * 0.01, fvg_context(c, s["i"], s["side"], ev))
+        it = st["tracked"][-1]
+        it["filled"] = True; it["fill_t"] = s["bar_t"]; it["expire_t"] = s["bar_t"] + 10 ** 9
+        busy = True
+    if first and c:
+        st["last_bsmc_bar"] = max(st.get("last_bsmc_bar", 0), c[-1]["t"])
+    track_update(cfg, st, "btc_smc", c, quiet=not alerts)
+
+
+def btc_brk(cfg, st, c, ev, alerts):
+    n = 20
+    a = atr_wilder(c)
+    last_done = st.get("last_bbrk_bar", 0)
+    first = last_done == 0
+    busy = any(it["strat"] == "btc_brk" for it in st.get("tracked", []))
+    for i in range(max(n + 1, len(c) - 3), len(c)):
+        x = c[i]
+        if x["t"] <= last_done:
+            continue
+        st["last_bbrk_bar"] = x["t"]
+        hh = max(b["h"] for b in c[i - n:i]); ll = min(b["l"] for b in c[i - n:i])
+        side = 1 if (x["c"] > hh and x["c"] > ev[i]) else -1 if (x["c"] < ll and x["c"] < ev[i]) else 0
+        if side == 0 or first or busy or not alerts or time.gmtime(x["t"]).tm_wday >= 5:
+            continue
+        d = 3 * a[i]
+        e = x["c"]
+        s = {"side": side, "entry": e, "sl": e - side * d, "tp": e + side * 2 * d, "bar_t": x["t"]}
+        buy = side == 1
+        lines = ["📌 الاستراتيجية: بيتكوين اختراق M5 🧪 تجريبية",
+                 ("🚀 بيتكوين: اختراق صاعد: شراء الآن بسعر السوق" if buy else "🔻 بيتكوين: اختراق هابط: بيع الآن بسعر السوق") + " | BTCUSD | M5",
+                 "",
+                 "📍 السعر الآن تقريباً: {:,.0f}".format(e),
+                 "🛑 الوقف: {:,.0f}  (المسافة {:,.0f}$ = 3×ATR)".format(s["sl"], d),
+                 "🎯 الهدف: {:,.0f}  ({:,.0f}$ = 1:2)".format(s["tp"], 2 * d)]
+        lines += edu_lines([
+            "شمعة 5 دقائق أغلقت " + ("فوق أعلى قمة" if buy else "تحت أدنى قاع") + " لآخر 100 دقيقة: " + ("المشترون" if buy else "البائعون") + " كسروا النطاق.",
+            "الصفقة مع الاتجاه: السعر " + ("فوق" if buy else "تحت") + " EMA200.",
+            "البيتكوين هذه الأيام في سوق اتجاهات قوية، والاختراق مع الحركة نجح أكثر من الارتداد عكسها.",
+            "الوقف 3×ATR بعيد عن ضجيج السوق، والهدف ضعف الوقف."])
+        lines += [""] + lot_lines(d, cfg)
+        lines += ["", "🧪 تجريبية: رابحة في آخر 3 أشهر، لكن بلا أفضلية على 5 سنوات. البوت يسجّل النتائج."] + FOOTER
+        msg = "\n".join(lines)
+        nb = news_block(st)
+        if nb:
+            msg += "\n\n" + NEWS_LINE.format(nb)
+        print(msg)
+        send_telegram(cfg, msg)
+        add_track(st, "btc_brk", s, M5, 1, 2.0, d * 0.01, fvg_context(c, i, side, ev))
+        it = st["tracked"][-1]
+        it["filled"] = True; it["fill_t"] = x["t"]; it["expire_t"] = x["t"] + 10 ** 9
+        busy = True
+    track_update(cfg, st, "btc_brk", c, quiet=not alerts)
+
+
 def mk_lot_lines(risk, contract, cfg):
     return risk_lines(risk * contract * cfg["MIN_LOT"])
 
@@ -972,9 +1084,9 @@ def save_state(cfg, st):
 
 # ------------------------------------------------------------- تسجيل النتائج والتقرير الأسبوعي
 RESULTS_FILE = os.path.join(HERE, "results.csv")
-NAMES = {"gold_smc": "ذهب SMC Order Block", "gold_brk": "ذهب اختراق M5", "gold": "ذهب FVG M5", "btc_fvg": "بيتكوين FVG", "btc_donch": "بيتكوين Donchian",
+NAMES = {"btc_smc": "بيتكوين SMC Order Block", "btc_brk": "بيتكوين اختراق M5", "gold_smc": "ذهب SMC Order Block", "gold_brk": "ذهب اختراق M5", "gold": "ذهب FVG M5", "btc_fvg": "بيتكوين FVG", "btc_donch": "بيتكوين Donchian",
          "gold_d1h": "ذهب Donchian", "eth_d1h": "إيثيريوم Donchian"}
-EXPECTED_WIN = {"gold_smc": 40, "gold_brk": 34, "gold": 35, "btc_fvg": 35, "btc_donch": 31, "gold_d1h": 34, "eth_d1h": 30}
+EXPECTED_WIN = {"btc_smc": 44, "btc_brk": 35, "gold_smc": 40, "gold_brk": 34, "gold": 35, "btc_fvg": 35, "btc_donch": 31, "gold_d1h": 34, "eth_d1h": 30}
 
 
 CTX_KEYS = ["hour", "weekday", "session", "sweep", "disp_atr", "gap_atr", "ema_dist_atr",
@@ -1257,6 +1369,12 @@ def check_once(cfg, st):
             check_donchian(cfg, st)
         except Exception as e:  # noqa: BLE001
             print("Donchian error:", e)
+    if cfg["ENABLE_BTC_SMC"] or cfg["ENABLE_BTC_BRK"] or any(
+            it.get("strat") in ("btc_smc", "btc_brk") for it in st.get("tracked", [])):
+        try:
+            check_btc_m5(cfg, st)
+        except Exception as e:  # noqa: BLE001
+            print("BTC M5 error:", e)
     if cfg["ENABLE_GOLD"]:
         try:
             check_gold(cfg, st)
@@ -1298,7 +1416,7 @@ def merge_state(mine, theirs):
     mine["tracked"] = tracked
     mine["closed_keys"] = closed[-500:]
     # "last processed bar" markers: never go back in time
-    for k in ("last_signal_bar", "last_gold_bar", "last_brk_bar", "last_smc_bar"):
+    for k in ("last_signal_bar", "last_gold_bar", "last_brk_bar", "last_smc_bar", "last_bsmc_bar", "last_bbrk_bar"):
         if theirs.get(k, 0) > mine.get(k, 0):
             mine[k] = theirs[k]
     # Donchian positions: keep the side that processed the most recent bar
