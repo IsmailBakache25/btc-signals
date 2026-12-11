@@ -1,11 +1,14 @@
 """Download hourly history from Twelve Data (free key) into data/<SYMBOL>.csv.
 Runs on GitHub Actions with the TWELVEDATA_API_KEY secret. Used only for strategy research."""
-import csv, json, os, time, urllib.error, urllib.parse, urllib.request
+import csv, gzip, json, os, time, urllib.error, urllib.parse, urllib.request
 
 KEY = os.environ.get("TWELVEDATA_API_KEY", "")
 SYMBOLS = os.environ.get("SYMBOLS", "XAU/USD,XAG/USD,EUR/USD,GBP/USD,USD/JPY,AUD/USD,GBP/JPY,ETH/USD,WTI/USD").split(",")
 START = os.environ.get("START", "2022-01-01")
 INTERVAL = os.environ.get("INTERVAL", "1h")
+MAX_PAGES = int(os.environ.get("MAX_PAGES", "12"))
+PAUSE = float(os.environ.get("PAUSE", "9"))
+GZIP = os.environ.get("GZIP", "") == "1"
 OUT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data")
 os.makedirs(OUT, exist_ok=True)
 LOG = open(os.path.join(OUT, "_log.txt"), "w")
@@ -32,12 +35,12 @@ def get(params):
 
 for sym in SYMBOLS:
     rows, end = {}, None
-    for page in range(12):
+    for page in range(MAX_PAGES):
         p = {"symbol": sym, "interval": INTERVAL, "outputsize": 5000, "timezone": "UTC", "order": "DESC"}
         if end:
             p["end_date"] = end
         d = get(p)
-        time.sleep(9)                       # free plan: max 8 requests per minute
+        time.sleep(PAUSE)                   # free plan: max 8 requests per minute (the bot uses some too)
         if d.get("status") != "ok":
             log(sym, "stop:", str(d.get("message", d))[:150])
             break
@@ -52,8 +55,8 @@ for sym in SYMBOLS:
             break
         end = oldest
     if rows:
-        fn = os.path.join(OUT, sym.replace("/", "") + ("" if INTERVAL == "1h" else "_" + INTERVAL) + ".csv")
-        with open(fn, "w", newline="") as f:
+        fn = os.path.join(OUT, sym.replace("/", "") + ("" if INTERVAL == "1h" else "_" + INTERVAL) + ".csv" + (".gz" if GZIP else ""))
+        with (gzip.open(fn, "wt", newline="") if GZIP else open(fn, "w", newline="")) as f:
             w = csv.writer(f); w.writerow(["datetime", "open", "high", "low", "close"])
             for k in sorted(rows):
                 v = rows[k]; w.writerow([k, v["open"], v["high"], v["low"], v["close"]])

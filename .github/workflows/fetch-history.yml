@@ -22,9 +22,12 @@ jobs:
         env:
           TWELVEDATA_API_KEY: ${{ secrets.TWELVEDATA_API_KEY }}
           PYTHONUNBUFFERED: "1"
-          SYMBOLS: "XAU/USD"
+          SYMBOLS: "BTC/USD"
           INTERVAL: "5min"
-          START: "2026-12-04"
+          START: "2022-01-01"
+          MAX_PAGES: "120"
+          PAUSE: "12"
+          GZIP: "1"
         run: python tools/fetch_history.py
       - name: Check news calendar access
         run: python -c "import urllib.request,json;r=urllib.request.urlopen(urllib.request.Request('https://nfs.faireconomy.media/ff_calendar_thisweek.json',headers={'User-Agent':'Mozilla/5.0'}),timeout=20);d=json.loads(r.read());open('data/_news.txt','w').write('\\n'.join(x['date']+' '+x['title'] for x in d if x.get('country')=='USD' and x.get('impact')=='High'))" || echo "news fetch failed" > data/_news.txt
