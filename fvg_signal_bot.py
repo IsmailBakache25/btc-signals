@@ -60,8 +60,11 @@ def load_config():
         "MIN_GAP_PCT": float(get("MIN_GAP_PCT", 0.05)),  # FVG: أصغر فجوة % من السعر
         "WAIT_HOURS": float(get("WAIT_HOURS", 4)),       # FVG: صلاحية الإشارة
         "SKIP_WEEKENDS": str(get("SKIP_WEEKENDS", "true")).lower() == "true",  # FVG فقط
-        # BTC M15 FVG alerts stopped on 2026-12-11 at Ismail's request (all FVG results were losses); open trades tracked silently
-        "ENABLE_FVG": str(get("ENABLE_FVG", "false")).lower() == "true",
+        # BTC M15 FVG back ON 2026-12-13 at Ismail's request, with a fixed 500$ stop / 1000$ target (5$ / 10$ at 0.01 lot).
+        # Backtest 2022-2026 (limit at the gap edge, one trade at a time, 0.03% cost): ~41% win, +0.15R a trade, every year positive.
+        "ENABLE_FVG": str(get("ENABLE_FVG", "true")).lower() == "true",
+        "BTC_FVG_SL_USD": float(get("BTC_FVG_SL_USD", 500.0)),    # fixed stop in BTC price $ (0 = stop behind the gap, old rule)
+        "BTC_FVG_TP_USD": float(get("BTC_FVG_TP_USD", 1000.0)),   # fixed target in BTC price $
         "ENABLE_DONCHIAN": str(get("ENABLE_DONCHIAN", "true")).lower() == "true",
         "DONCH_N": int(get("DONCH_N", 20)),
         "DONCH_EXIT_N": int(get("DONCH_EXIT_N", 10)),
@@ -1011,18 +1014,21 @@ def build_message(s, cfg, source):
     lines = [
         "📌 الاستراتيجية: بيتكوين FVG (M15) 🧪 تجريبية",
         head + " | FVG | BTCUSD | M15",
-        "🧪 تجريبية: الاختبار الواقعي لم يُظهر أفضلية واضحة. البوت يسجّل نتيجتها لنحكم بعد 50 صفقة. ادخلوا بأقل لوت.",
+        ("🧪 تجريبية: في اختبار 5 سنوات ربحت حوالي 41% من الصفقات بنسبة 1:2. البوت يسجّل نتيجتها لنحكم بعد 50 صفقة. ادخلوا بأقل لوت."
+         if cfg["BTC_FVG_SL_USD"] > 0 else
+         "🧪 تجريبية: الاختبار الواقعي لم يُظهر أفضلية واضحة. البوت يسجّل نتيجتها لنحكم بعد 50 صفقة. ادخلوا بأقل لوت."),
         "",
         "📍 الدخول: " + fmt(s["entry"]),
         "🛑 الوقف: " + fmt(s["sl"]) + "  (المسافة " + fmt(s["risk"]) + "$)",
-        "🎯 الهدف: " + fmt(s["tp"]) + "  (1:" + "{:g}".format(cfg["RR"]) + ")",
+        "🎯 الهدف: " + fmt(s["tp"]) + "  (1:" + "{:g}".format(abs(s["tp"] - s["entry"]) / s["risk"]) + ")",
         "⏳ صالحة حتى: " + expires.strftime("%H:%M") + " بتوقيت الجزائر، ثم ألغِ الأمر",
     ]
     buy = s["side"] == "BUY"
     lines += edu_lines([
         "تكوّنت فجوة سعرية (FVG) بين " + fmt(s["gap"][0]) + " و" + fmt(s["gap"][1]) + " بعد شمعة اندفاع " + ("صاعدة" if buy else "هابطة") + " قوية.",
         "الاتجاه " + ("صاعد" if buy else "هابط") + ": السعر " + ("فوق" if buy else "تحت") + " EMA200 (" + fmt(s["ema"]) + ") على 15 دقيقة.",
-        "الوقف وراء الفجوة: إن رجع السعر إلى هناك فالفكرة فشلت."])
+        ("وقف ثابت " + fmt(s["risk"]) + "$ وهدف " + fmt(abs(s["tp"] - s["entry"])) + "$ من سعر الدخول (سكالبينغ بنسبة 1:2)."
+         if cfg["BTC_FVG_SL_USD"] > 0 else "الوقف وراء الفجوة: إن رجع السعر إلى هناك فالفكرة فشلت.")])
     lines += [""] + lot_lines(s["risk"], cfg)
     if bar_close.weekday() >= 5:
         lines.append("⚠️ ويكند: السيولة ضعيفة والإشارات أقل موثوقية.")
@@ -1268,6 +1274,15 @@ def check_fvg(cfg, st):
         if not alerts:
             st["last_signal_bar"] = s["bar_t"]
             continue
+        if cfg["BTC_FVG_SL_USD"] > 0:                  # fixed scalping stop / target (Ismail: lose 5$ or win 10$ at 0.01 lot)
+            sg = 1 if s["side"] == "BUY" else -1
+            s["sl"] = s["entry"] - sg * cfg["BTC_FVG_SL_USD"]
+            s["tp"] = s["entry"] + sg * cfg["BTC_FVG_TP_USD"]
+            s["risk"] = cfg["BTC_FVG_SL_USD"]
+            if any(it.get("strat") == "btc_fvg" for it in st.get("tracked", [])):
+                print("BTC FVG signal skipped: one BTC FVG trade/order at a time")
+                st["last_signal_bar"] = s["bar_t"]
+                continue
         if time.time() - (s["bar_t"] + M15) > cfg["WAIT_HOURS"] * 3600:
             continue
         if cfg["SKIP_WEEKENDS"] and local(s["bar_t"] + M15).weekday() >= 5:
@@ -1282,7 +1297,7 @@ def check_fvg(cfg, st):
         if send_telegram(cfg, msg):
             sent += 1
         st["last_signal_bar"] = s["bar_t"]
-        add_track(st, "btc_fvg", s, M15, int(cfg["WAIT_HOURS"] * 3600 // M15), cfg["RR"], s["risk"] * 0.01,
+        add_track(st, "btc_fvg", s, M15, int(cfg["WAIT_HOURS"] * 3600 // M15), abs(s["tp"] - s["entry"]) / s["risk"], s["risk"] * 0.01,
                   fvg_context(c, i, s["side"], ev))
     track_update(cfg, st, "btc_fvg", c, quiet=not alerts)
     last = c[-1]
